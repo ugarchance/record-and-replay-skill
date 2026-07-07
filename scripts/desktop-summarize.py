@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""record-and-replay — masaüstü kaydı (OpenAdapt recording.db) özetleyici.
+"""record-and-replay — masaüstü kaydı (desktop-events.jsonl) özetleyici.
 
-Ham action_event akışını skill üretimine uygun kompakt bir markdown zaman
-çizelgesine indirger: pencere değişimleri başlık olur, ardışık tuş vuruşları
-yazı bloklarına birleştirilir, tıklar pencere bağlamıyla verilir.
-
-Bir oturum dizini verildiğinde duraklatma bölümlerini (recording-partN.db,
-desktop-record.sh pause/resume üretir) sırasıyla tek çizelgede birleştirir.
+Lite kaydedicinin ham event akışını skill üretimine uygun kompakt bir markdown
+zaman çizelgesine indirger: pencere değişimleri başlık olur, ardışık tuş
+vuruşları yazı bloklarına birleştirilir, tıklar screenshot referanslarıyla
+verilir. Duraklatma bölümlerini (desktop-events-partN.jsonl) sırayla birleştirir.
 
 Kullanım:
-    desktop-summarize.py <sessionDir|recording.db> [--full] [--dump-screens <dir> [--every N]]
+    desktop-summarize.py <sessionDir|desktop-events.jsonl> [--full]
 
---dump-screens: screenshot blob'larını PNG olarak diske yazar (her N'incisi,
-varsayılan 10) — ajan bunları görsel bağlam için okuyabilir.
-
-Sadece stdlib kullanır (sqlite3); herhangi bir python3 ile çalışır.
+Sadece stdlib kullanır; herhangi bir python3 ile çalışır.
 """
 
 import json
 import re
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -34,136 +28,26 @@ SPECIAL_KEYS = {
     "space": " ", "delete": "⌦",
 }
 
+MODIFIERS = {"shift", "shift_r", "ctrl", "ctrl_r", "alt", "alt_r", "alt_gr",
+             "cmd", "cmd_r", "caps_lock"}
 
-def fmt_ts(seconds: float) -> str:
-    s = int(seconds)
+
+def fmt_ts(ms: float) -> str:
+    s = int(ms / 1000)
     return f"[{s // 60:02d}:{s % 60:02d}]"
 
 
-def summarize_db(db_path: Path, out: list, full: bool, dump_dir, every: int, seg: str):
-    """Tek bir recording.db'yi out listesine ekler; (task, sayımlar) döner."""
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
-
-    rec = con.execute("SELECT * FROM recording ORDER BY id LIMIT 1").fetchone()
-    t0 = float(rec["timestamp"]) if rec else 0.0
-
-    windows = {
-        row["timestamp"]: (row["title"] or "(başlıksız pencere)")
-        for row in con.execute("SELECT timestamp, title FROM window_event")
-    }
-
-    actions = con.execute(
-        "SELECT * FROM action_event WHERE disabled IS NOT 1 ORDER BY timestamp"
-    ).fetchall()
-
-    current_window = None
-    text_buf: list[str] = []
-    text_start = None
-
-    def flush_text():
-        nonlocal text_buf, text_start
-        if text_buf:
-            typed = "".join(text_buf)
-            out.append(f"- {fmt_ts(text_start - t0)} type → \"{typed}\"")
-            text_buf = []
-            text_start = None
-
-    def set_window(ts):
-        nonlocal current_window
-        title = windows.get(ts)
-        if title and title != current_window:
-            flush_text()
-            current_window = title
-            out.append("")
-            out.append(f"## {title}")
-
-    for a in actions:
-        name = a["name"] or ""
-        ts = float(a["timestamp"])
-        set_window(a["window_event_timestamp"])
-
-        if name in ("press", "release"):
-            if name == "release":
-                continue
-            ch = a["key_char"]
-            key = (a["key_name"] or a["canonical_key_name"] or "").lower()
-            if ch:
-                if text_start is None:
-                    text_start = ts
-                text_buf.append(ch)
-            elif key in ("space",):
-                if text_start is None:
-                    text_start = ts
-                text_buf.append(" ")
-            elif key:
-                if key in ("shift", "ctrl", "alt", "cmd", "caps_lock"):
-                    continue
-                flush_text()
-                out.append(f"- {fmt_ts(ts - t0)} press {SPECIAL_KEYS.get(key, key)}")
-        elif name in ("click", "doubleclick", "singleclick"):
-            if a["mouse_pressed"] in (0, False):
-                continue
-            flush_text()
-            btn = a["mouse_button_name"] or "left"
-            x, y = a["mouse_x"], a["mouse_y"]
-            seg_desc = a["active_segment_description"]
-            label = f' "{seg_desc}"' if seg_desc else ""
-            out.append(
-                f"- {fmt_ts(ts - t0)} {name} ({btn}) @ "
-                f"({int(x or 0)},{int(y or 0)}){label}"
-            )
-        elif name == "scroll":
-            if full:
-                out.append(f"- {fmt_ts(ts - t0)} scroll")
-        elif name == "type":
-            flush_text()
-            chars = a["key_char"] or ""
-            out.append(f"- {fmt_ts(ts - t0)} type → \"{chars}\"")
-        elif full:
-            out.append(f"- {fmt_ts(ts - t0)} {name}")
-
-    flush_text()
-
-    n_screens = con.execute("SELECT count(*) FROM screenshot").fetchone()[0]
-
-    if dump_dir:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        rows = con.execute(
-            "SELECT id, timestamp, png_data FROM screenshot ORDER BY timestamp"
-        ).fetchall()
-        dumped = 0
-        for idx, row in enumerate(rows):
-            if idx % every != 0 or not row["png_data"]:
-                continue
-            ts_rel = int(float(row["timestamp"]) - t0)
-            (dump_dir / f"{seg}screen-{ts_rel:05d}s-id{row['id']}.png").write_bytes(
-                row["png_data"]
-            )
-            dumped += 1
-        if dumped:
-            out.append("")
-            out.append(f"_{dumped} ekran görüntüsü yazıldı → {dump_dir}_")
-
-    task = rec["task_description"] if rec else "?"
-    con.close()
-    return task, len(actions), len(windows), n_screens
-
-
 def summarize_jsonl(file: Path, out: list, full: bool):
-    """Lite motorun desktop-events.jsonl formatını özetler."""
-    n_actions = n_windows = n_screens = 0
+    """Tek bir desktop-events.jsonl bölümünü out listesine ekler."""
+    n_actions = n_windows = 0
     task = "?"
     text_buf: list[str] = []
     text_start = None
 
-    def fmt(ms):
-        return fmt_ts(ms / 1000.0)
-
     def flush_text():
         nonlocal text_buf, text_start
         if text_buf:
-            out.append(f"- {fmt(text_start)} type → \"{''.join(text_buf)}\"")
+            out.append(f"- {fmt_ts(text_start)} type → \"{''.join(text_buf)}\"")
             text_buf = []
             text_start = None
 
@@ -178,10 +62,12 @@ def summarize_jsonl(file: Path, out: list, full: bool):
             if kind == "session":
                 if e.get("type") == "started":
                     task = e.get("name", "?")
-                    out.append(f"- {fmt(t)} ▶ session started (limit: {e.get('timeLimitMinutes')}m)")
+                    out.append(f"- {fmt_ts(t)} ▶ session started (limit: {e.get('timeLimitMinutes')}m)")
                 elif e.get("type") == "stopping":
                     flush_text()
-                    out.append(f"- {fmt(t)} ■ session stopped ({e.get('reason')})")
+                    out.append(f"- {fmt_ts(t)} ■ session stopped ({e.get('reason')})")
+                elif full:
+                    out.append(f"- {fmt_ts(t)} {e.get('type')}")
             elif kind == "window":
                 flush_text()
                 n_windows += 1
@@ -201,41 +87,27 @@ def summarize_jsonl(file: Path, out: list, full: bool):
                         if text_start is None:
                             text_start = t
                         text_buf.append(" ")
-                    elif key and key not in ("shift", "shift_r", "ctrl", "alt", "cmd", "caps_lock"):
+                    elif key and key not in MODIFIERS:
                         flush_text()
-                        out.append(f"- {fmt(t)} press {SPECIAL_KEYS.get(key, key)}")
+                        out.append(f"- {fmt_ts(t)} press {SPECIAL_KEYS.get(key, key)}")
                 elif typ == "click":
                     flush_text()
                     shot = f" [screens/{e['screenshot']}]" if e.get("screenshot") else ""
-                    out.append(f"- {fmt(t)} click ({e.get('button')}) @ ({e.get('x')},{e.get('y')}){shot}")
+                    out.append(f"- {fmt_ts(t)} click ({e.get('button')}) @ ({e.get('x')},{e.get('y')}){shot}")
                 elif typ == "scroll" and full:
-                    out.append(f"- {fmt(t)} scroll @ ({e.get('x')},{e.get('y')})")
+                    out.append(f"- {fmt_ts(t)} scroll @ ({e.get('x')},{e.get('y')})")
     flush_text()
-    return task, n_actions, n_windows, n_screens
+    return task, n_actions, n_windows
 
 
 def part_number(p: Path) -> int:
-    m = re.search(r"-part(\d+)\.(?:db|jsonl)$", p.name)
+    m = re.search(r"-part(\d+)\.jsonl$", p.name)
     return int(m.group(1)) if m else 10**9  # güncel bölüm en sona
 
 
 def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     full = "--full" in sys.argv
-    dump_dir = None
-    if "--dump-screens" in sys.argv:
-        i = sys.argv.index("--dump-screens")
-        if i + 1 < len(sys.argv):
-            dump_dir = Path(sys.argv[i + 1])
-            if str(dump_dir) in args:
-                args.remove(str(dump_dir))
-    every = 10
-    if "--every" in sys.argv:
-        i = sys.argv.index("--every")
-        if i + 1 < len(sys.argv):
-            every = max(1, int(sys.argv[i + 1]))
-            if sys.argv[i + 1] in args:
-                args.remove(sys.argv[i + 1])
 
     if not args:
         print(__doc__, file=sys.stderr)
@@ -243,46 +115,34 @@ def main() -> int:
 
     target = Path(args[0]).expanduser()
     if target.is_dir():
-        # Duraklatma bölümleri sırayla, güncel bölüm en sonda. Her iki motorun
-        # formatı da desteklenir (lite: desktop-events.jsonl, openadapt: recording.db).
-        dbs = sorted(
-            list(target.glob("recording-part*.db")) + list(target.glob("desktop-events-part*.jsonl")),
-            key=part_number,
-        )
-        for current in ("recording.db", "desktop-events.jsonl"):
-            if (target / current).exists():
-                dbs.append(target / current)
+        files = sorted(target.glob("desktop-events-part*.jsonl"), key=part_number)
+        if (target / "desktop-events.jsonl").exists():
+            files.append(target / "desktop-events.jsonl")
     else:
-        dbs = [target]
+        files = [target]
 
-    dbs = [d for d in dbs if d.exists()]
-    if not dbs:
+    files = [f for f in files if f.exists()]
+    if not files:
         print(f"kayıt bulunamadı: {target}", file=sys.stderr)
         return 1
 
     out: list = []
-    totals = [0, 0, 0]
+    total_actions = total_windows = 0
     task = "?"
-    for i, db in enumerate(dbs):
-        if len(dbs) > 1:
+    for i, f in enumerate(files):
+        if len(files) > 1:
             out.append("")
             if i > 0:
                 out.append(f"--- ⏸ kayıt duraklatıldı / ▶ bölüm {i + 1} ---")
             else:
                 out.append(f"--- bölüm {i + 1} ---")
-        seg = f"part{i + 1}-" if len(dbs) > 1 else ""
-        if db.suffix == ".jsonl":
-            t, a, w, s = summarize_jsonl(db, out, full)
-        else:
-            t, a, w, s = summarize_db(db, out, full, dump_dir, every, seg)
+        t, a, w = summarize_jsonl(f, out, full)
         task = t
-        totals[0] += a
-        totals[1] += w
-        totals[2] += s
-    # Lite motorun screenshot'ları dosya olarak durur (JPEG); saydır.
-    screens = target / "screens" if target.is_dir() else None
-    if screens and screens.exists():
-        totals[2] += len(list(screens.glob("*.jpg")))
+        total_actions += a
+        total_windows += w
+
+    screens = (target if target.is_dir() else target.parent) / "screens"
+    n_screens = len(list(screens.glob("*.jpg"))) if screens.exists() else 0
 
     MAX_LINES = 500
     if not full and len(out) > MAX_LINES:
@@ -291,9 +151,9 @@ def main() -> int:
         out.append("")
         out.append(f"… {dropped} satır kırpıldı — --full ile tekrar çalıştır.")
 
-    parts_note = f", {len(dbs)} bölüm" if len(dbs) > 1 else ""
+    parts_note = f", {len(files)} bölüm" if len(files) > 1 else ""
     print(f"# Masaüstü kayıt özeti — görev: {task}")
-    print(f"_{totals[0]} action event, {totals[1]} pencere olayı, {totals[2]} screenshot{parts_note}._")
+    print(f"_{total_actions} input event, {total_windows} pencere değişimi, {n_screens} screenshot{parts_note}._")
     print(f"_{SENSITIVE_HINT}_")
     print("\n".join(out))
     return 0

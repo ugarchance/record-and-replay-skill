@@ -44,6 +44,21 @@ if (hasChrome()) {
   if (sh('npx', ['playwright', 'install', 'chromium']).status !== 0) process.exit(1);
 }
 
+// Masaüstü kayıt motoru için minimal Python venv (pynput+mss+pillow, ~50MB).
+// uv yoksa atlanır — tarayıcı modu Python'suz da tam çalışır.
+const VENV = path.join(HERE, '.venv-desktop');
+const venvPython = path.join(VENV, IS_WIN ? 'Scripts' : 'bin', IS_WIN ? 'python.exe' : 'python');
+if (fs.existsSync(venvPython)) {
+  console.log('→ Masaüstü venv mevcut (.venv-desktop).');
+} else if (spawnSync('uv', ['--version'], { stdio: 'ignore', shell: IS_WIN }).status === 0) {
+  console.log('→ Masaüstü kayıt venv\'i kuruluyor (pynput+mss+pillow)…');
+  if (sh('uv', ['venv', '--python', '3.12', VENV]).status === 0) {
+    sh('uv', ['pip', 'install', '--python', venvPython, 'pynput', 'mss', 'pillow']);
+  }
+} else {
+  console.log('→ uv bulunamadı; masaüstü modu için: https://docs.astral.sh/uv/ kurup `node setup.mjs` tekrar çalıştırın (tarayıcı modu etkilenmez).');
+}
+
 if (!process.argv.includes('--skip-self-test')) {
   console.log('→ Self-test çalıştırılıyor…');
   if (sh('node', [path.join('scripts', 'recorder.mjs'), '--self-test']).status !== 0) process.exit(1);

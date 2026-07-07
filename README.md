@@ -9,14 +9,13 @@ Inspired by OpenAI Codex's macOS-only Record & Replay plugin, rebuilt on open to
 | Mode | macOS | Windows | Linux |
 |---|---|---|---|
 | Browser recording (Playwright) | ✅ | ✅ | ✅ |
-| Desktop recording (lite engine, default) | ✅ | ✅ | ✅ (X11) |
-| Desktop recording (OpenAdapt engine, opt-in) | ✅ | ✅ (Administrator terminal) | ❌ |
+| Desktop recording (event stream) | ✅ | ✅ | ✅ (X11) |
 
 ## How it works
 
 **Browser mode** (default — richest evidence): launches a headed browser via Playwright (your installed Google Chrome if available, bundled Chromium otherwise) and records every user action into `events.jsonl` — each with **multiple selector candidates** (`testId` → `role+name` → `id` → `text` → `css`) — plus Playwright trace chunks (DOM snapshots + screenshots, 60 s checkpoints).
 
-**Desktop mode**: the default **lite engine** is a single-process recorder (pynput) capturing global mouse/keyboard events, active-window changes and a half-resolution JPEG at each click into `desktop-events.jsonl` + `screens/` — the same philosophy as Codex's native Record & Replay (an event/context stream, **not** video) at ~1-3% CPU. An optional [OpenAdapt](https://github.com/OpenAdaptAI/OpenAdapt) engine (`--engine openadapt`) provides rich SQLite capture at much higher cost.
+**Desktop mode**: a single-process recorder (pynput) captures global mouse/keyboard events, active-window changes and a half-resolution JPEG at each click into `desktop-events.jsonl` + `screens/` — the same philosophy as Codex's native Record & Replay (an event/context stream, **not** video) at ~0-3% CPU.
 
 The agent then reads the recording (compact markdown summaries via the bundled summarizers), treats it as **evidence of intent** — not a pixel-by-pixel script — and generates a reusable skill with semantic locators and verification steps.
 
@@ -31,11 +30,7 @@ node install.mjs    # link into agent skill dirs (symlink on macOS/Linux, juncti
 
 `install.mjs` links the skill into `~/.claude/skills/`, `~/.codex/skills/` and `~/.config/opencode/skills/` for every agent that is installed. For any other agent supporting the SKILL.md format, link the folder into its skill directory.
 
-Desktop mode additionally needs:
-
-```bash
-uv tool install --python 3.12 "openadapt[capture]" --with matplotlib
-```
+Desktop mode's Python env (`.venv-desktop`: pynput+mss+pillow, ~50 MB) is created by `setup.mjs` automatically when [uv](https://docs.astral.sh/uv/) is installed.
 
 ## Usage
 
@@ -65,7 +60,7 @@ python3 scripts/desktop-summarize.py ~/.agents/recordings/my-task
 ### Performance defaults (lightweight by design)
 
 - Browser trace defaults to **light**: full DOM snapshots per action, **no continuous screencast** (`--trace full` re-enables screenshots, `--trace off` disables tracing entirely).
-- Desktop capture defaults to the **lite engine**: single process, no continuous screen reading, no video — measured at ~0-3% CPU while recording. The OpenAdapt engine (opt-in) is multi-process and heavy; `--video` is experimental and can overwhelm a machine (full-resolution raw frame pipeline) — it warns for a reason.
+- Desktop capture is a **single process with no continuous screen reading and no video** — measured at ~0-3% CPU while recording. (Continuous full-res video capture was tried and rejected: the raw frame pipeline can overwhelm a machine.)
 - Typing is debounced, scroll/selection sampled, the event stream is rate-limited — a 30-minute recording stays in the tens of MB, not GBs.
 - Stopping is signal-free on every platform (STOP-file watch) — recordings always finalize cleanly, including on Windows.
 
@@ -87,7 +82,8 @@ python3 scripts/desktop-summarize.py ~/.agents/recordings/my-task
 | `scripts/recorder.mjs` | Browser recorder (`--self-test` for a headless end-to-end check). |
 | `scripts/summarize.mjs` | `events.jsonl` → compact markdown timeline. |
 | `scripts/desktop-record.mjs` | Desktop recorder driver: start/pause/resume/stop/status. |
-| `scripts/desktop-summarize.py` | `recording.db` → markdown timeline + optional PNG dump (stdlib only). |
+| `scripts/desktop-lite-recorder.py` | Desktop engine: single-process event/window/click-screenshot stream. |
+| `scripts/desktop-summarize.py` | `desktop-events.jsonl` → markdown timeline (stdlib only). |
 | `scripts/replay-template.mjs` | Skeleton for generated replay scripts. |
 | `setup.mjs` / `install.mjs` | Cross-platform setup & agent-dir linking. |
 

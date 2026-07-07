@@ -3,7 +3,7 @@ name: record-and-replay
 description: Record the user's actions — browser (Playwright event stream + trace) or native desktop (lightweight event/window/screenshot stream) — on macOS, Windows and Linux for up to 30 minutes, then turn the demonstration into a reusable agent skill. Use when the user asks you to watch them perform a task, record a workflow, or create/refine a skill from their demonstration. Agent-agnostic — works in Claude Code, Codex, opencode, or any agent with shell access.
 ---
 
-# Record & Replay (Playwright + OpenAdapt)
+# Record & Replay (browser + desktop)
 
 Record & Replay lets an agent learn a user-demonstrated workflow and turn it into a reusable skill. Two modes:
 
@@ -82,12 +82,9 @@ Before creating or refining a skill, read and follow the `skill-creator` skill i
 
 ## Desktop recording (macOS, Windows, Linux/X11)
 
-Setup: `uv tool install --python 3.12 "openadapt[capture]" --with matplotlib` (provides the Python runtime and deps; the default recorder itself is the bundled single-process `desktop-lite-recorder.py`). Permissions: on macOS grant Input Monitoring + Screen Recording + Accessibility to the **terminal app running the agent** (System Settings → Privacy & Security). Without permissions the capture silently records 0 events — check with `status` after the first 10 seconds.
+Setup: `node setup.mjs` (creates the minimal `.venv-desktop` Python env — pynput+mss+pillow, ~50 MB; requires [uv](https://docs.astral.sh/uv/)). Permissions: on macOS grant Input Monitoring + Screen Recording + Accessibility to the **terminal app running the agent** (System Settings → Privacy & Security). Without permissions the capture silently records 0 events — check with `status` after the first 10 seconds.
 
-Two engines — **always default to `lite`**:
-
-- `lite` (default): single process, ~1-3% CPU. Event stream + active-window changes + a half-resolution JPEG at each click (max 1/700ms) → `desktop-events.jsonl` + `screens/`. This is Codex-parity: Codex's Record & Replay also records an event/context stream, not video.
-- `--engine openadapt`: multi-process OpenAdapt capture into SQLite (`recording.db`) — heavy (can exceed 100% CPU); only when rich per-action full screenshots are explicitly needed. `--video` (implies openadapt) is EXPERIMENTAL and can overwhelm the machine — never use it unless the user explicitly insists after being warned.
+The engine is a single-process recorder (~0-3% CPU): input event stream + active-window changes + a half-resolution JPEG at each click (max 1/700ms) → `desktop-events.jsonl` + `screens/`. This is Codex-parity: Codex's Record & Replay also records an event/context stream, **not video** — do not try to add continuous video/screen capture; it can overwhelm the machine.
 
 Workflow mirrors browser mode (all commands cross-platform):
 
@@ -100,7 +97,7 @@ Workflow mirrors browser mode (all commands cross-platform):
 
 Desktop-specific caveats:
 
-- **NO masking**: every keystroke and screenshot is raw. Treat `recording.db` as fully sensitive; never quote literal secrets — use placeholders.
+- **NO masking**: every keystroke and screenshot is raw. Treat `desktop-events.jsonl` and `screens/` as fully sensitive; never quote literal secrets — use placeholders.
 - Desktop events are coordinates + window titles, weaker than browser selectors. When generating a replay skill, map actions to the shared `computer-use` skill's semantic tools (accessibility-tree find + click/type via cua-driver) instead of raw coordinates; use the recording as intent evidence.
 - One desktop recording at a time (`~/.agents/recordings/.desktop-lock`); browser and desktop recordings may run together only if the workflow genuinely spans both.
 
@@ -111,8 +108,7 @@ Desktop-specific caveats:
 | `scripts/recorder.mjs` | Browser recorder. `--self-test` runs a headless end-to-end check (throwaway profile). |
 | `scripts/summarize.mjs` | `events.jsonl` → compact markdown timeline (`--full` for everything). |
 | `scripts/replay-template.mjs` | Skeleton for generated browser replay scripts. |
-| `scripts/desktop-record.mjs` | Desktop recorder driver: `start/pause/resume/stop/status <slug>` — cross-platform, engine-aware. |
-| `scripts/desktop-lite-recorder.py` | Default desktop engine: single-process event/window/click-screenshot stream (~1-3% CPU). |
-| `scripts/desktop-runner.py` | Optional OpenAdapt engine runner (STOP-file based, spawn-safe). |
-| `scripts/desktop-summarize.py` | `desktop-events.jsonl` / `recording.db` → markdown timeline (segments merged). |
+| `scripts/desktop-record.mjs` | Desktop recorder driver: `start/pause/resume/stop/status <slug>` — cross-platform. |
+| `scripts/desktop-lite-recorder.py` | Desktop engine: single-process event/window/click-screenshot stream (~0-3% CPU). |
+| `scripts/desktop-summarize.py` | `desktop-events.jsonl` → markdown timeline (segments merged). |
 | `setup.mjs` / `install.mjs` | Cross-platform setup / link into agent skill dirs (`.sh` wrappers exist for POSIX). |
