@@ -1,0 +1,14 @@
+{
+  "name": "record-and-replay-skill",
+  "private": true,
+  "type": "module",
+  "description": "Playwright-based user action recorder for turning browser demonstrations into reusable agent skills.",
+  "scripts": {
+    "record": "node scripts/recorder.mjs",
+    "summarize": "node scripts/summarize.mjs",
+    "self-test": "node scripts/recorder.mjs --self-test"
+  },
+  "dependencies": {
+    "playwright": "^1.61.0"
+  }
+}
