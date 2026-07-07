@@ -49,6 +49,13 @@ if (!Number.isFinite(minutesNum) || minutesNum <= 0) {
 }
 const MINUTES = Math.min(minutesNum, 240);
 const BROWSER_PREF = argValue('--browser', 'chrome'); // chrome | chromium
+// Trace modu: light (varsayılan — DOM snapshot var, sürekli screenshot YOK; CPU dostu),
+// full (screenshot'lı, ağır), off (sadece events.jsonl).
+const TRACE_MODE = ['light', 'full', 'off'].includes(argValue('--trace', 'light'))
+  ? argValue('--trace', 'light') : 'light';
+// Varsayılan kontrol yüzeyi ayrı yüzen mini pencere (Codex tarzı); --badge
+// sayfa-içi rozete döner (panelin açılamadığı ortamlar için).
+const USE_BADGE = hasFlag('--badge');
 const SESSION_NAME =
   argValue('--name') || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
@@ -162,6 +169,8 @@ function writeSession(extra) {
     name: SESSION_NAME,
     startedAt: new Date(startedAt).toISOString(),
     timeLimitMinutes: MINUTES,
+    traceMode: TRACE_MODE,
+    controls: USE_BADGE ? 'badge' : 'panel',
     eventsPath: EVENTS_PATH,
     outDir: OUT_DIR,
   };
@@ -176,6 +185,8 @@ const NONCE = crypto.randomUUID();
 
 const INIT_SCRIPT = `(() => {
   if (window.__rrInstalled) return;
+  // Kontrol paneli penceresi kayıt yüzeyi DEĞİL: hiçbir listener takma.
+  if (location.href.indexOf('__rr_control_panel__') !== -1) return;
   window.__rrInstalled = true;
 
   // Binding'i closure'a al ve window'dan sil: sayfa JS'i event enjekte edemesin.
@@ -441,8 +452,8 @@ const INIT_SCRIPT = `(() => {
     }, 1000);
   }, { capture: true, passive: true });
 
-  // --- REC rozeti (sadece üst frame): Stop + Pause/Resume --------------------
-  if (window === window.top) {
+  // --- REC rozeti (sadece --badge modunda; varsayılan kontrol yüzeyi paneldir)
+  if (window === window.top && ${USE_BADGE}) {
     // Otoriter pause durumu Node tarafındadır; buton tıkları Node'a gider,
     // Node yeni durumu __rrSetPaused ile tüm sayfalara yayınlar.
     let rrPaused = ${JSON.stringify(false)};
@@ -513,6 +524,55 @@ Avoid quitting the browser entirely (Cmd+Q) — the last minute of visual trace 
 </div></body>`)}`;
 
 // ---------------------------------------------------------------------------
+// Kontrol paneli: ayrı, küçük bir tarayıcı penceresi (Codex'in native
+// Recording Controls NSPanel'inin karşılığı). Kayıt yüzeyinin dışında yaşar:
+// init script bu sayfaya listener takmaz, event'leri kayda girmez.
+// ---------------------------------------------------------------------------
+const PANEL_MARKER = '__rr_control_panel__';
+const PANEL_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Recording</title></head>
+<body data-rr="${PANEL_MARKER}" style="margin:0;background:#111;color:#fff;font:13px -apple-system,Segoe UI,sans-serif;overflow:hidden;user-select:none">
+<div style="display:flex;align-items:center;gap:10px;padding:10px 14px;height:100vh;box-sizing:border-box">
+  <span id="dot" style="width:10px;height:10px;border-radius:50%;background:#f43;flex:none;animation:p 1.2s infinite"></span>
+  <span id="t" style="font-variant-numeric:tabular-nums;min-width:86px">REC 00:00</span>
+  <button id="pause" style="background:#555;color:#fff;border:0;border-radius:999px;padding:5px 12px;font:600 12px inherit;cursor:pointer">Pause</button>
+  <button id="stop" style="background:#f43;color:#fff;border:0;border-radius:999px;padding:5px 12px;font:600 12px inherit;cursor:pointer">Stop</button>
+  <button id="discard" title="Discard recording" style="background:transparent;color:#999;border:1px solid #444;border-radius:999px;padding:5px 10px;font:600 12px inherit;cursor:pointer">🗑</button>
+</div>
+<style>@keyframes p{50%{opacity:.3}}</style>
+<script>
+  const NONCE = ${JSON.stringify('%NONCE%')};
+  let paused = false, acc = 0, last = Date.now(), armed = false, armTimer = null;
+  const $ = (id) => document.getElementById(id);
+  function send(type) { try { window.__rrEmit({ nonce: NONCE, type }); } catch {} }
+  window.__rrSetPaused = (p) => { paused = !!p; render(); };
+  $('pause').onclick = () => send('rr_pause_clicked');
+  $('stop').onclick = () => send('rr_stop_clicked');
+  $('discard').onclick = () => {
+    if (!armed) {
+      armed = true; render();
+      armTimer = setTimeout(() => { armed = false; render(); }, 4000);
+    } else {
+      clearTimeout(armTimer);
+      send('rr_discard_clicked');
+    }
+  };
+  function render() {
+    $('dot').style.background = paused ? '#fa0' : '#f43';
+    $('dot').style.animationPlayState = paused ? 'paused' : 'running';
+    $('pause').textContent = paused ? 'Resume' : 'Pause';
+    $('pause').style.background = paused ? '#2a7' : '#555';
+    $('discard').textContent = armed ? 'Sure?' : '🗑';
+    $('discard').style.color = armed ? '#f43' : '#999';
+    $('discard').style.borderColor = armed ? '#f43' : '#444';
+    const s = Math.floor(acc / 1000);
+    $('t').textContent = (paused ? 'PAUSED ' : 'REC ') +
+      String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+  }
+  setInterval(() => { const n = Date.now(); if (!paused) acc += n - last; last = n; render(); }, 1000);
+  render();
+</script></body></html>`;
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 const { chromium } = await import('playwright');
@@ -520,6 +580,8 @@ const { chromium } = await import('playwright');
 let context = null;
 let stopping = false;
 let paused = false;
+let controlPage = null;
+let discarding = false;
 let timeLimitTimer = null;
 let stopFileTimer = null;
 let traceTimer = null;
@@ -549,6 +611,7 @@ async function setPaused(next) {
   for (const p of context.pages()) {
     p.evaluate(`window.__rrSetPaused && window.__rrSetPaused(${paused})`).catch(() => {});
   }
+  if (TRACE_MODE === 'off') return;
   for (let i = 0; chunkBusy && i < 50; i += 1) {
     await new Promise((r) => setTimeout(r, 100));
   }
@@ -603,7 +666,7 @@ async function requestStop(reason) {
   }
 
   if (context) {
-    if (!paused) {
+    if (TRACE_MODE !== 'off' && !paused) {
       // Pause durumunda aktif chunk yoktur; final chunk sadece kayıt sürüyorsa alınır.
       chunkIndex += 1;
       const finalChunk = path.join(OUT_DIR, `trace-${String(chunkIndex).padStart(3, '0')}.zip`);
@@ -621,12 +684,20 @@ async function requestStop(reason) {
 
   await new Promise((resolve) => eventsStream.end(resolve));
 
+  // Discard (Codex'in "Discard Recording"i): kanıtları sil, oturumu işaretle.
+  if (discarding) {
+    try { fs.rmSync(EVENTS_PATH, { force: true }); } catch {}
+    for (const c of traceChunks) { try { fs.rmSync(c, { force: true }); } catch {} }
+    traceChunks = [];
+  }
+
   const summary = {
-    status: 'completed',
+    status: discarding ? 'discarded' : 'completed',
     endReason: reason,
     endedAt: new Date().toISOString(),
     durationSeconds: Math.round((Date.now() - startedAt) / 1000),
-    eventCount: seq,
+    eventCount: discarding ? 0 : seq,
+    traceMode: TRACE_MODE,
     traceChunks,
     tracePath: traceChunks.length ? traceChunks[traceChunks.length - 1] : null,
   };
@@ -684,9 +755,16 @@ try {
   process.exit(1);
 }
 
-await context.tracing.start({ screenshots: true, snapshots: true, title: `record-and-replay ${SESSION_NAME}` });
-await context.tracing.startChunk();
-traceTimer = setInterval(rotateTraceChunk, 60_000);
+if (TRACE_MODE !== 'off') {
+  // light: DOM snapshot'ları var, sürekli screencast YOK — CPU dostu varsayılan.
+  await context.tracing.start({
+    screenshots: TRACE_MODE === 'full',
+    snapshots: true,
+    title: `record-and-replay ${SESSION_NAME}`,
+  });
+  await context.tracing.startChunk();
+  traceTimer = setInterval(rotateTraceChunk, 60_000);
+}
 
 // Stop butonu ve DOM olayları bu binding üzerinden düşer. Nonce, init script'in
 // closure'ı dışından (sayfa JS'i) gelen sahte çağrıları eler.
@@ -694,7 +772,8 @@ await context.exposeBinding('__rrEmit', (source, payload) => {
   if (!payload || payload.nonce !== NONCE) return;
   const { nonce, ...rest } = payload;
   let url = '';
-  try { url = source.page.url(); } catch {}
+  let srcPage = null;
+  try { srcPage = source.page; url = srcPage.url(); } catch {}
   if (rest.type === 'rr_stop_clicked') {
     emit({ kind: 'session', type: 'stop_button', url });
     requestStop('user_stopped');
@@ -704,15 +783,27 @@ await context.exposeBinding('__rrEmit', (source, payload) => {
     setPaused(!paused).catch(() => {});
     return;
   }
+  if (rest.type === 'rr_discard_clicked') {
+    discarding = true;
+    requestStop('user_discarded');
+    return;
+  }
+  // Panel sayfasından kontrol-dışı hiçbir şey kayda girmez (zaten listener yok).
+  if (srcPage && srcPage === controlPage) return;
   emit({ kind: 'dom', url, ...rest });
 });
 await context.addInitScript(INIT_SCRIPT);
 
 let openPages = 0;
+const attachedPages = new WeakSet();
+const isPanel = (page) => page === controlPage || page.url().includes(PANEL_MARKER);
 function attachPage(page) {
+  if (isPanel(page)) return; // panel penceresi kayıt yüzeyi değil
+  attachedPages.add(page);
   openPages += 1;
   emit({ kind: 'page', type: 'page_opened', url: page.url() });
   page.on('framenavigated', (frame) => {
+    if (isPanel(page)) return;
     if (frame === page.mainFrame()) {
       emit({ kind: 'page', type: 'navigated', url: frame.url() });
       // Yeni dokümandaki rozet varsayılan olarak "kayıtta" görünür; duraklatılmışsa senkronla.
@@ -728,6 +819,7 @@ function attachPage(page) {
     emit({ kind: 'page', type: 'dialog', dialogType: dialog.type(), message: dialog.message().slice(0, 300) });
   });
   page.on('close', () => {
+    if (isPanel(page)) return;
     openPages -= 1;
     emit({ kind: 'page', type: 'page_closed' });
     if (openPages <= 0 && !stopping) {
@@ -738,6 +830,52 @@ function attachPage(page) {
 }
 context.on('page', attachPage);
 for (const page of context.pages()) attachPage(page);
+
+// --- Kontrol panelini aç (varsayılan; --badge modunda sayfa-içi rozet kullanılır)
+const PANEL_URL = 'data:text/html,' + encodeURIComponent(PANEL_HTML.replace('%NONCE%', NONCE));
+async function openControlPanel() {
+  if (stopping || USE_BADGE) return;
+  if (controlPage && !controlPage.isClosed()) return;
+  const opener = context.pages().find((p) => !p.isClosed() && !isPanel(p));
+  if (!opener) return;
+  try {
+    // Ekranın sağ altına konumlan (headless'ta varsayılanlar yeterli).
+    const geom = await opener.evaluate(() => ({
+      w: screen.availWidth || 1280,
+      h: screen.availHeight || 800,
+    })).catch(() => ({ w: 1280, h: 800 }));
+    const W = 340; const H = 64;
+    const left = Math.max(0, geom.w - W - 24);
+    const top = Math.max(0, geom.h - H - 60);
+
+    const pagePromise = context.waitForEvent('page', { timeout: 8000 });
+    const browser = context.browser();
+    if (browser) {
+      // Birincil yol: CDP ile gerçek ayrı pencere (popup engellerinden bağımsız).
+      const cdp = await browser.newBrowserCDPSession();
+      await cdp.send('Target.createTarget', { url: PANEL_URL, newWindow: true, width: W, height: H, left, top });
+      await cdp.detach().catch(() => {});
+    } else {
+      await opener.evaluate(([url, l, t2, w2, h2]) => {
+        window.open(url, '__rr_panel', `width=${w2},height=${h2},left=${l},top=${t2},popup=yes`);
+      }, [PANEL_URL, left, top, W, H]);
+    }
+    const panel = await pagePromise;
+    await panel.waitForURL((u) => String(u).includes(PANEL_MARKER), { timeout: 8000 });
+    // attachPage bu sayfayı about:blank aşamasında saymış olabilir; geri düş.
+    if (attachedPages.has(panel)) openPages -= 1;
+    controlPage = panel;
+    if (paused) panel.evaluate('window.__rrSetPaused && window.__rrSetPaused(true)').catch(() => {});
+    panel.on('close', () => {
+      controlPage = null;
+      // Kullanıcı paneli yanlışlıkla kapatırsa yeniden aç (kayıt sürüyorsa).
+      if (!stopping) setTimeout(() => { openControlPanel().catch(() => {}); }, 800);
+    });
+    emit({ kind: 'session', type: 'control_panel_opened' });
+  } catch (e) {
+    emit({ kind: 'session', type: 'control_panel_failed', message: String(e && e.message) });
+  }
+}
 
 emit({
   kind: 'session',
@@ -753,6 +891,7 @@ if (SELF_TEST) {
   await firstPage.addInitScript('window.__rrSelfTest = true;');
 }
 await firstPage.goto(START_URL || START_PAGE).catch(() => {});
+await openControlPanel();
 
 // Başlangıç onayı: arka planda başlatan ajan bu satırı log'dan okuyup doğrular.
 console.log(JSON.stringify({ status: 'recording', outDir: OUT_DIR, sessionPath: SESSION_PATH, pid: process.pid, timeLimitMinutes: MINUTES }));
@@ -797,15 +936,26 @@ if (SELF_TEST) {
   await page.keyboard.type('kargo takip');
   await page.keyboard.press('Enter'); // debounce dolmadan Enter-submit: flush şart
   await page.waitForTimeout(1500);
-  // Pause/Resume: temiz bir sayfada test et (form submit navigasyonu askıda bırakabilir).
+  // Pause/Resume/Stop: kontrol paneli PENCERESİ üzerinden test edilir.
   await page.goto('data:text/html,' + encodeURIComponent('<button id="btn2">Second</button>'));
-  await page.click('#__rr-badge-host #pause'); // Playwright shadow DOM'u deler
+  for (let i = 0; i < 40 && (!controlPage || controlPage.isClosed()); i += 1) {
+    await page.waitForTimeout(250);
+  }
+  if (!controlPage) {
+    console.log(JSON.stringify({ selfTestError: 'control_panel_missing' }));
+    await requestStop('self_test_done');
+  }
+  await controlPage.click('#pause');
   await page.waitForTimeout(800);
   await page.click('#btn2'); // paused — düşürülmeli
   await page.waitForTimeout(400);
-  await page.click('#__rr-badge-host #pause'); // resume
+  await controlPage.click('#pause'); // resume
   await page.waitForTimeout(800);
   await page.click('#btn2'); // resumed — kaydedilmeli
   await page.waitForTimeout(600);
-  await requestStop('self_test_done');
+  try {
+    await controlPage.click('#stop'); // panel üzerinden durdurma → user_stopped
+    await page.waitForTimeout(10000);
+  } catch { /* stop context'i kapatır; beklenen */ }
+  await requestStop('self_test_done'); // güvenlik ağı — stop çalıştıysa no-op
 }

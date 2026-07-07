@@ -39,13 +39,13 @@ Installs the `playwright` npm package. Browsers are NOT downloaded when Google C
 
 2. **Verify startup once** (~2-3 seconds after launching — a single check, not a polling loop): confirm `~/.agents/recordings/<slug>/session.json` exists with `"status": "recording"` (the recorder also prints a `{"status":"recording",...}` line to the log on success). If the check fails, read the log: `recording_already_active` (exit 2) means another recording holds the lock; `launch_failed` or a missing-module error means setup is needed. Report the actual problem instead of telling the user recording has begun.
 
-3. After the startup check, **do not sleep, poll, or wait in a loop**. End your turn: tell the user recording has begun, what the time limit is, and that the floating badge has **Pause** and **Stop** buttons — they can pause anytime (nothing is captured while paused, not even trace screenshots), and finish via Stop or by closing the window (but not quitting the browser entirely with Cmd+Q, which can lose the last minute of visual trace).
+3. After the startup check, **do not sleep, poll, or wait in a loop**. End your turn: tell the user recording has begun, what the time limit is, and that a small **floating control window** (bottom-right, like Codex's recording controls) has a timer plus **Pause/Resume**, **Stop** and **Discard** (tap twice to confirm) buttons. Nothing is captured while paused — events and trace both stop. If they close the control window by accident it reopens itself; closing the main browser window also ends the session (avoid quitting the browser entirely with Cmd+Q, which can lose the last minute of trace). Pass `--badge` at start to use an in-page badge instead of the control window (fallback for exotic environments).
 
-4. Pause/resume (user asks you to pause, or you need to skip a sensitive stretch): `touch ~/.agents/recordings/<slug>/PAUSE` pauses within 2 seconds; delete the file to resume. The badge buttons and the PAUSE file stay in sync; `session.json` carries the current `paused` state. Paused intervals appear as `paused`/`resumed` markers in `events.jsonl` and are absent from the trace.
+4. Pause/resume (user asks you to pause, or you need to skip a sensitive stretch): `touch ~/.agents/recordings/<slug>/PAUSE` pauses within 2 seconds; delete the file to resume. The control-window buttons and the PAUSE file stay in sync; `session.json` carries the current `paused` state. Paused intervals appear as `paused`/`resumed` markers in `events.jsonl` and are absent from the trace.
 
 5. When the user says they are done:
    - If the process is still running, stop it gracefully: `touch ~/.agents/recordings/<slug>/STOP` (the recorder notices within 2 seconds and finalizes).
-   - Read `session.json` — `status: "recording"` means still live; `"completed"` means outputs are final. `endReason` is one of `user_stopped` (Stop badge), `browser_closed`, `stop_file`, `time_limit`, `signal`, `event_limit`.
+   - Read `session.json` — `status: "recording"` means still live; `"completed"` means outputs are final; `"discarded"` means the user pressed Discard — the evidence files were deleted, acknowledge and NEVER create a skill from it. `endReason` is one of `user_stopped`, `user_discarded`, `browser_closed`, `stop_file`, `time_limit`, `signal`, `event_limit`.
    - Inspect the captured events **before responding**: run `node scripts/summarize.mjs <outDir>` for a compact timeline, then read `events.jsonl` directly for steps that need detail.
 
 6. Cancellation is defined by **content, not endReason**: if the recording contains few or no `kind: "dom"` events — whatever the endReason — treat it as cancelled. Acknowledge, do not create or update a skill.
@@ -60,7 +60,7 @@ Only one recording can be active at a time (lock file `~/.agents/recordings/.loc
 
 ## Interpreting Events
 
-`events.jsonl` is the primary evidence; `session.json` gives timing/paths only; the `trace-NNN.zip` chunks are the visual ground truth (`npx playwright show-trace <outDir>/trace-*.zip` shows screenshots + DOM snapshots — use them when the JSONL alone is ambiguous; `session.json`'s `traceChunks` lists them in order).
+`events.jsonl` is the primary evidence; `session.json` gives timing/paths only; the `trace-NNN.zip` chunks are the DOM-level ground truth (`npx playwright show-trace <outDir>/trace-*.zip`; `session.json`'s `traceChunks` lists them in order). Trace defaults to **light** mode — full DOM snapshots per action but no continuous screenshots (keeps CPU low). Start with `--trace full` when the user wants pixel-perfect visual evidence, or `--trace off` for the absolute minimum footprint.
 
 Each line is one event: `{seq, t (ms since start), kind, type, url, ...}`.
 
@@ -86,7 +86,7 @@ Setup: `uv tool install --python 3.12 "openadapt[capture]" --with matplotlib`. P
 
 Workflow mirrors browser mode (all commands cross-platform):
 
-1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/recording.db`. It prints `{"status":"recording",...}` on success; on `recording_already_active` or `start_failed`, report the real problem.
+1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/recording.db`. It prints `{"status":"recording",...}` on success; on `recording_already_active` or `start_failed`, report the real problem. Default capture is lightweight: per-action screenshots instead of continuous video encoding; add `--video` only if the user explicitly wants full video.
 2. **Verify once** ~10s in: `node scripts/desktop-record.mjs status <slug>` — if the user is active but `actionEvents` stays 0, permissions are missing; tell the user which ones. Then end your turn as in browser mode (no polling).
 3. Pause/resume: `node scripts/desktop-record.mjs pause <slug>` / `resume <slug>`. Pause closes the current segment (`recording-partN.db`) and stops all capture; resume opens a new segment. (Segment-based because OpenAdapt cannot be safely suspended in place.) `status` reports `paused: true`.
 4. Stop: `node scripts/desktop-record.mjs stop <slug>` (graceful triple-SIGINT on macOS/Linux; best-effort `taskkill` on Windows — data survives because OpenAdapt streams to SQLite continuously; also auto-stops at the time limit; works from paused state too).

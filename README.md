@@ -55,10 +55,17 @@ python3 scripts/desktop-summarize.py ~/.agents/recordings/my-task
 
 ### Recording controls
 
-- **In-browser badge** with live timer, **Pause/Resume** and **Stop** buttons (like Codex's recording controls). While paused, *nothing* is captured — events **and** trace screenshots both stop.
-- Agent/file control: `touch <outDir>/PAUSE` (delete to resume), `touch <outDir>/STOP`. Stays in sync with the badge buttons.
-- Auto-stop at the time limit; closing the browser window also ends the session (avoid Cmd+Q — the last minute of the visual trace may be lost; everything else survives thanks to 60 s trace checkpoints).
+- **Floating control window** (bottom-right, separate from the recorded pages — like Codex's native Recording Controls panel): live timer, **Pause/Resume**, **Stop**, and **Discard** (two-tap confirm; deletes all evidence, session ends as `discarded`). Reopens itself if closed by accident. Pass `--badge` to use an in-page badge instead.
+- While paused, *nothing* is captured — events **and** trace both stop.
+- Agent/file control: `touch <outDir>/PAUSE` (delete to resume), `touch <outDir>/STOP`. Stays in sync with the window buttons.
+- Auto-stop at the time limit; closing the browser window also ends the session (avoid Cmd+Q — the last minute of the trace may be lost; everything else survives thanks to 60 s trace checkpoints).
 - Desktop pause/resume is segment-based (suspending the capture process could silently kill the macOS event tap) — the summarizer merges segments into one timeline.
+
+### Performance defaults (lightweight by design)
+
+- Browser trace defaults to **light**: full DOM snapshots per action, **no continuous screencast** (`--trace full` re-enables screenshots, `--trace off` disables tracing entirely).
+- Desktop capture defaults to **per-action screenshots** instead of continuous video encoding (`--video` opts back in).
+- Typing is debounced, scroll/selection sampled, the event stream is rate-limited — a 30-minute recording stays in the tens of MB, not GBs.
 
 ## Design notes
 

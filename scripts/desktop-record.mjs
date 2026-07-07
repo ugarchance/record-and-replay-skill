@@ -25,9 +25,13 @@ import os from 'node:os';
 const IS_WIN = process.platform === 'win32';
 const ROOT = path.join(os.homedir(), '.agents', 'recordings');
 
-const [CMD, SLUG, MINUTES_RAW] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+// --video: sürekli video encode (ağır). Varsayılan: aksiyon-başına screenshot
+// (RECORD_IMAGES) — CPU dostu ve skill üretimi için yeterli.
+const USE_VIDEO = rawArgs.includes('--video');
+const [CMD, SLUG, MINUTES_RAW] = rawArgs.filter((a) => !a.startsWith('--'));
 if (!CMD || !SLUG) {
-  console.error('usage: desktop-record.mjs start|pause|resume|stop|status <slug> [minutes]');
+  console.error('usage: desktop-record.mjs start|pause|resume|stop|status <slug> [minutes] [--video]');
   process.exit(2);
 }
 const MINUTES = Math.min(Math.max(Number(MINUTES_RAW || 30) || 30, 1), 240);
@@ -113,12 +117,20 @@ async function stopProcess(pid) {
 function launchRecorder(minutes) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const logFd = fs.openSync(LOG_FILE, 'a');
-  const child = spawn('openadapt', ['capture', 'start', '--name', SLUG, '--video', '--no-audio'], {
+  const captureArgs = ['capture', 'start', '--name', SLUG, '--no-audio',
+    USE_VIDEO ? '--video' : '--no-video'];
+  const child = spawn('openadapt', captureArgs, {
     cwd: ROOT, // OpenAdapt kayıt dizinini CWD altına <slug>/ olarak yazar
     detached: !IS_WIN,
     stdio: ['ignore', logFd, logFd],
     shell: IS_WIN, // Windows'ta .exe/PATHEXT çözümü için
     windowsHide: true,
+    env: {
+      ...process.env,
+      // Varsayılan hafif mod: video encode yok, event anında screenshot var.
+      RECORD_VIDEO: USE_VIDEO ? 'true' : 'false',
+      RECORD_IMAGES: USE_VIDEO ? 'false' : 'true',
+    },
   });
   child.unref();
   fs.closeSync(logFd);
