@@ -17,6 +17,7 @@ varsayılan 10) — ajan bunları görsel bağlam için okuyabilir.
 Sadece stdlib kullanır (sqlite3); herhangi bir python3 ile çalışır.
 """
 
+import json
 import re
 import sqlite3
 import sys
@@ -149,9 +150,73 @@ def summarize_db(db_path: Path, out: list, full: bool, dump_dir, every: int, seg
     return task, len(actions), len(windows), n_screens
 
 
+def summarize_jsonl(file: Path, out: list, full: bool):
+    """Lite motorun desktop-events.jsonl formatını özetler."""
+    n_actions = n_windows = n_screens = 0
+    task = "?"
+    text_buf: list[str] = []
+    text_start = None
+
+    def fmt(ms):
+        return fmt_ts(ms / 1000.0)
+
+    def flush_text():
+        nonlocal text_buf, text_start
+        if text_buf:
+            out.append(f"- {fmt(text_start)} type → \"{''.join(text_buf)}\"")
+            text_buf = []
+            text_start = None
+
+    with open(file, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            kind = e.get("kind")
+            t = e.get("t", 0)
+            if kind == "session":
+                if e.get("type") == "started":
+                    task = e.get("name", "?")
+                    out.append(f"- {fmt(t)} ▶ session started (limit: {e.get('timeLimitMinutes')}m)")
+                elif e.get("type") == "stopping":
+                    flush_text()
+                    out.append(f"- {fmt(t)} ■ session stopped ({e.get('reason')})")
+            elif kind == "window":
+                flush_text()
+                n_windows += 1
+                out.append("")
+                out.append(f"## {e.get('title')}")
+            elif kind == "input":
+                n_actions += 1
+                typ = e.get("type")
+                if typ == "press":
+                    ch = e.get("char")
+                    key = (e.get("key") or "").lower()
+                    if ch:
+                        if text_start is None:
+                            text_start = t
+                        text_buf.append(ch)
+                    elif key == "space":
+                        if text_start is None:
+                            text_start = t
+                        text_buf.append(" ")
+                    elif key and key not in ("shift", "shift_r", "ctrl", "alt", "cmd", "caps_lock"):
+                        flush_text()
+                        out.append(f"- {fmt(t)} press {SPECIAL_KEYS.get(key, key)}")
+                elif typ == "click":
+                    flush_text()
+                    shot = f" [screens/{e['screenshot']}]" if e.get("screenshot") else ""
+                    out.append(f"- {fmt(t)} click ({e.get('button')}) @ ({e.get('x')},{e.get('y')}){shot}")
+                elif typ == "scroll" and full:
+                    out.append(f"- {fmt(t)} scroll @ ({e.get('x')},{e.get('y')})")
+    flush_text()
+    return task, n_actions, n_windows, n_screens
+
+
 def part_number(p: Path) -> int:
-    m = re.search(r"recording-part(\d+)\.db$", p.name)
-    return int(m.group(1)) if m else 10**9  # recording.db en sona
+    m = re.search(r"-part(\d+)\.(?:db|jsonl)$", p.name)
+    return int(m.group(1)) if m else 10**9  # güncel bölüm en sona
 
 
 def main() -> int:
@@ -178,10 +243,15 @@ def main() -> int:
 
     target = Path(args[0]).expanduser()
     if target.is_dir():
-        # Duraklatma bölümleri sırayla, güncel bölüm (recording.db) en sonda.
-        dbs = sorted(target.glob("recording-part*.db"), key=part_number)
-        if (target / "recording.db").exists():
-            dbs.append(target / "recording.db")
+        # Duraklatma bölümleri sırayla, güncel bölüm en sonda. Her iki motorun
+        # formatı da desteklenir (lite: desktop-events.jsonl, openadapt: recording.db).
+        dbs = sorted(
+            list(target.glob("recording-part*.db")) + list(target.glob("desktop-events-part*.jsonl")),
+            key=part_number,
+        )
+        for current in ("recording.db", "desktop-events.jsonl"):
+            if (target / current).exists():
+                dbs.append(target / current)
     else:
         dbs = [target]
 
@@ -201,11 +271,18 @@ def main() -> int:
             else:
                 out.append(f"--- bölüm {i + 1} ---")
         seg = f"part{i + 1}-" if len(dbs) > 1 else ""
-        t, a, w, s = summarize_db(db, out, full, dump_dir, every, seg)
+        if db.suffix == ".jsonl":
+            t, a, w, s = summarize_jsonl(db, out, full)
+        else:
+            t, a, w, s = summarize_db(db, out, full, dump_dir, every, seg)
         task = t
         totals[0] += a
         totals[1] += w
         totals[2] += s
+    # Lite motorun screenshot'ları dosya olarak durur (JPEG); saydır.
+    screens = target / "screens" if target.is_dir() else None
+    if screens and screens.exists():
+        totals[2] += len(list(screens.glob("*.jpg")))
 
     MAX_LINES = 500
     if not full and len(out) > MAX_LINES:

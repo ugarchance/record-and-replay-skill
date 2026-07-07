@@ -1,6 +1,6 @@
 ---
 name: record-and-replay
-description: Record the user's actions — browser (Playwright event stream + trace, all platforms) or native desktop (OpenAdapt mouse/keyboard/screenshots, macOS & Windows) — for up to 30 minutes, then turn the demonstration into a reusable agent skill. Use when the user asks you to watch them perform a task, record a workflow, or create/refine a skill from their demonstration. Agent-agnostic — works in Claude Code, Codex, opencode, or any agent with shell access.
+description: Record the user's actions — browser (Playwright event stream + trace) or native desktop (lightweight event/window/screenshot stream) — on macOS, Windows and Linux for up to 30 minutes, then turn the demonstration into a reusable agent skill. Use when the user asks you to watch them perform a task, record a workflow, or create/refine a skill from their demonstration. Agent-agnostic — works in Claude Code, Codex, opencode, or any agent with shell access.
 ---
 
 # Record & Replay (Playwright + OpenAdapt)
@@ -8,7 +8,7 @@ description: Record the user's actions — browser (Playwright event stream + tr
 Record & Replay lets an agent learn a user-demonstrated workflow and turn it into a reusable skill. Two modes:
 
 - **Browser mode** (default, richest evidence): a headed Playwright browser (system Google Chrome if available) records every user action into `events.jsonl` with multiple selector candidates, plus Playwright trace chunks (`trace-NNN.zip`). Works on macOS, Windows and Linux.
-- **Desktop mode** (native apps): OpenAdapt records global mouse/keyboard events, window context and screenshots into `recording.db`. Use it when the workflow leaves the browser. Works on macOS and Windows (OpenAdapt has no Linux support). See "Desktop recording" below.
+- **Desktop mode** (native apps): a lightweight single-process recorder (pynput) captures global mouse/keyboard events, active-window changes and click-moment screenshots into `desktop-events.jsonl` + `screens/` — Codex-parity (Codex records an event/context stream too, not video), ~1-3% CPU. Works on macOS, Windows and Linux (X11). See "Desktop recording" below.
 
 Pick browser mode whenever the workflow is browser-only — its semantic selectors produce far better skills than desktop coordinates.
 
@@ -80,17 +80,22 @@ Before creating or refining a skill, read and follow the `skill-creator` skill i
 - Save new skills to `~/.agents/skills/<skill-name>/` and symlink them into the agent skill directories (see `install.sh` for the pattern) so every agent on this machine can use them.
 - Parametrize what varies (dates, amounts, names) and hard-code what does not. State the workflow's purpose and verification criteria in the generated SKILL.md.
 
-## Desktop recording (OpenAdapt — macOS & Windows)
+## Desktop recording (macOS, Windows, Linux/X11)
 
-Setup: `uv tool install --python 3.12 "openadapt[capture]" --with matplotlib`. Permissions: on macOS grant Input Monitoring + Screen Recording + Accessibility to the **terminal app running the agent** (System Settings → Privacy & Security); on Windows run from an Administrator terminal. Without permissions the capture silently records 0 events — check with `status` after the first 10 seconds.
+Setup: `uv tool install --python 3.12 "openadapt[capture]" --with matplotlib` (provides the Python runtime and deps; the default recorder itself is the bundled single-process `desktop-lite-recorder.py`). Permissions: on macOS grant Input Monitoring + Screen Recording + Accessibility to the **terminal app running the agent** (System Settings → Privacy & Security). Without permissions the capture silently records 0 events — check with `status` after the first 10 seconds.
+
+Two engines — **always default to `lite`**:
+
+- `lite` (default): single process, ~1-3% CPU. Event stream + active-window changes + a half-resolution JPEG at each click (max 1/700ms) → `desktop-events.jsonl` + `screens/`. This is Codex-parity: Codex's Record & Replay also records an event/context stream, not video.
+- `--engine openadapt`: multi-process OpenAdapt capture into SQLite (`recording.db`) — heavy (can exceed 100% CPU); only when rich per-action full screenshots are explicitly needed. `--video` (implies openadapt) is EXPERIMENTAL and can overwhelm the machine — never use it unless the user explicitly insists after being warned.
 
 Workflow mirrors browser mode (all commands cross-platform):
 
-1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/recording.db`. It prints `{"status":"recording",...}` on success; on `recording_already_active` or `start_failed`, report the real problem. Default capture is lightweight: per-action screenshots instead of continuous video encoding; add `--video` only if the user explicitly wants full video.
+1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/`. It prints `{"status":"recording",...}` on success; on `recording_already_active` or `start_failed`, report the real problem.
 2. **Verify once** ~10s in: `node scripts/desktop-record.mjs status <slug>` — if the user is active but `actionEvents` stays 0, permissions are missing; tell the user which ones. Then end your turn as in browser mode (no polling).
-3. Pause/resume: `node scripts/desktop-record.mjs pause <slug>` / `resume <slug>`. Pause closes the current segment (`recording-partN.db`) and stops all capture; resume opens a new segment. (Segment-based because OpenAdapt cannot be safely suspended in place.) `status` reports `paused: true`.
-4. Stop: `node scripts/desktop-record.mjs stop <slug>` (graceful triple-SIGINT on macOS/Linux; best-effort `taskkill` on Windows — data survives because OpenAdapt streams to SQLite continuously; also auto-stops at the time limit; works from paused state too).
-5. Inspect: `python3 scripts/desktop-summarize.py <outDir>` (Windows: `python`) → markdown timeline (window-titled sections, coalesced typing, clicks; segments merged in order with pause markers). Add `--dump-screens <dir> [--every N]` to export PNG screenshots for visual context — read a few around the key moments.
+3. Pause/resume: `node scripts/desktop-record.mjs pause <slug>` / `resume <slug>`. Pause closes the current segment and stops all capture; resume opens a new segment. `status` reports `paused: true`.
+4. Stop: `node scripts/desktop-record.mjs stop <slug>` — signal-free on every platform: the recorder watches a STOP file and finalizes gracefully (also auto-stops at the time limit; works from paused state too). `cleanStop: false` in the output means the fallback kill was needed.
+5. Inspect: `python3 scripts/desktop-summarize.py <outDir>` (Windows: `python`) → markdown timeline (window-titled sections, coalesced typing, clicks with their screenshot refs; segments merged in order with pause markers). Read a few JPEGs from `screens/` around the key moments for visual context.
 6. Then follow the same rules as browser mode: cancellation by content, create a skill by default, ask when ambiguous.
 
 Desktop-specific caveats:
@@ -106,6 +111,8 @@ Desktop-specific caveats:
 | `scripts/recorder.mjs` | Browser recorder. `--self-test` runs a headless end-to-end check (throwaway profile). |
 | `scripts/summarize.mjs` | `events.jsonl` → compact markdown timeline (`--full` for everything). |
 | `scripts/replay-template.mjs` | Skeleton for generated browser replay scripts. |
-| `scripts/desktop-record.mjs` | Desktop recorder driver (OpenAdapt): `start/pause/resume/stop/status <slug>` — cross-platform. |
-| `scripts/desktop-summarize.py` | `recording.db` → markdown timeline (segments merged) + optional PNG dump. |
+| `scripts/desktop-record.mjs` | Desktop recorder driver: `start/pause/resume/stop/status <slug>` — cross-platform, engine-aware. |
+| `scripts/desktop-lite-recorder.py` | Default desktop engine: single-process event/window/click-screenshot stream (~1-3% CPU). |
+| `scripts/desktop-runner.py` | Optional OpenAdapt engine runner (STOP-file based, spawn-safe). |
+| `scripts/desktop-summarize.py` | `desktop-events.jsonl` / `recording.db` → markdown timeline (segments merged). |
 | `setup.mjs` / `install.mjs` | Cross-platform setup / link into agent skill dirs (`.sh` wrappers exist for POSIX). |

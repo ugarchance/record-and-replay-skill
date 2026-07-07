@@ -9,13 +9,14 @@ Inspired by OpenAI Codex's macOS-only Record & Replay plugin, rebuilt on open to
 | Mode | macOS | Windows | Linux |
 |---|---|---|---|
 | Browser recording (Playwright) | ✅ | ✅ | ✅ |
-| Desktop recording (OpenAdapt) | ✅ | ✅ (Administrator terminal) | ❌ (OpenAdapt has no Linux support) |
+| Desktop recording (lite engine, default) | ✅ | ✅ | ✅ (X11) |
+| Desktop recording (OpenAdapt engine, opt-in) | ✅ | ✅ (Administrator terminal) | ❌ |
 
 ## How it works
 
 **Browser mode** (default — richest evidence): launches a headed browser via Playwright (your installed Google Chrome if available, bundled Chromium otherwise) and records every user action into `events.jsonl` — each with **multiple selector candidates** (`testId` → `role+name` → `id` → `text` → `css`) — plus Playwright trace chunks (DOM snapshots + screenshots, 60 s checkpoints).
 
-**Desktop mode**: records global mouse/keyboard events, window context and screenshots via [OpenAdapt](https://github.com/OpenAdaptAI/OpenAdapt) into a SQLite `recording.db`.
+**Desktop mode**: the default **lite engine** is a single-process recorder (pynput) capturing global mouse/keyboard events, active-window changes and a half-resolution JPEG at each click into `desktop-events.jsonl` + `screens/` — the same philosophy as Codex's native Record & Replay (an event/context stream, **not** video) at ~1-3% CPU. An optional [OpenAdapt](https://github.com/OpenAdaptAI/OpenAdapt) engine (`--engine openadapt`) provides rich SQLite capture at much higher cost.
 
 The agent then reads the recording (compact markdown summaries via the bundled summarizers), treats it as **evidence of intent** — not a pixel-by-pixel script — and generates a reusable skill with semantic locators and verification steps.
 
@@ -64,8 +65,9 @@ python3 scripts/desktop-summarize.py ~/.agents/recordings/my-task
 ### Performance defaults (lightweight by design)
 
 - Browser trace defaults to **light**: full DOM snapshots per action, **no continuous screencast** (`--trace full` re-enables screenshots, `--trace off` disables tracing entirely).
-- Desktop capture defaults to **per-action screenshots** instead of continuous video encoding (`--video` opts back in).
+- Desktop capture defaults to the **lite engine**: single process, no continuous screen reading, no video — measured at ~0-3% CPU while recording. The OpenAdapt engine (opt-in) is multi-process and heavy; `--video` is experimental and can overwhelm a machine (full-resolution raw frame pipeline) — it warns for a reason.
 - Typing is debounced, scroll/selection sampled, the event stream is rate-limited — a 30-minute recording stays in the tens of MB, not GBs.
+- Stopping is signal-free on every platform (STOP-file watch) — recordings always finalize cleanly, including on Windows.
 
 ## Design notes
 
