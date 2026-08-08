@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * record-and-replay — events.jsonl özetleyici.
+ * record-and-replay — events.jsonl summarizer.
  *
- * Ham event akışını, skill'e çevirmeye uygun kompakt bir markdown zaman
- * çizelgesine indirger: navigasyonlar başlık olur, ardışık gürültü (scroll,
- * selection) bastırılır, her aksiyon en iyi selector adayıyla tek satırda verilir.
+ * Reduces the raw event stream to a compact markdown timeline suited to skill
+ * generation: navigations become headings, consecutive noise (scroll, selection)
+ * is suppressed, and each action is one line with its best selector candidate.
  *
  * Usage: node summarize.mjs <events.jsonl|sessionDir> [--full]
  */
@@ -19,7 +19,15 @@ if (!input) {
   console.error('Usage: node summarize.mjs <events.jsonl | session dir> [--full]');
   process.exit(1);
 }
+if (!fs.existsSync(input)) {
+  console.error(`Not found: ${input}`);
+  process.exit(1);
+}
 if (fs.statSync(input).isDirectory()) input = path.join(input, 'events.jsonl');
+if (!fs.existsSync(input)) {
+  console.error(`No events.jsonl at ${input} — the recording may have been discarded or never started (check session.json).`);
+  process.exit(1);
+}
 
 const lines = fs
   .readFileSync(input, 'utf8')
@@ -60,8 +68,8 @@ let lastLine = null;
 let repeatCount = 1;
 
 function push(line) {
-  // Ardışık aynı aksiyonlar düşürülmez, sayaçla birleştirilir: "click … (x3)".
-  // Gerçek tekrarlı tıklar (ör. miktar artırma stepper'ı) kaybolmamalı.
+  // Consecutive identical actions are collapsed with a counter, not dropped:
+  // "click … (x3)". Genuinely repeated clicks (e.g. a quantity stepper) must survive.
   if (line === lastLine && !FULL) {
     repeatCount += 1;
     out[out.length - 1] = `${line} (x${repeatCount})`;
@@ -75,7 +83,7 @@ function push(line) {
 function urlHeading(url) {
   if (!url || url === currentUrl) return;
   currentUrl = url;
-  lastLine = null; // dedupe durumu sayfa sınırından sızmasın
+  lastLine = null; // do not let dedupe state leak across a page boundary
   repeatCount = 1;
   const short = url.startsWith('data:')
     ? url.includes('Recording%20started') ? '(start page)' : `(data: page ${url.slice(0, 60)}…)`
@@ -88,7 +96,7 @@ for (const e of lines) {
   const time = ts(e.t || 0);
   if (e.kind === 'session') {
     if (e.type === 'started') push(`- ${time} ▶ session started (limit: ${e.timeLimitMinutes}m)`);
-    if (e.type === 'paused') push(`- ${time} ⏸ paused (bu aralıkta hiçbir şey kaydedilmedi)`);
+    if (e.type === 'paused') push(`- ${time} ⏸ paused (nothing was recorded during this interval)`);
     if (e.type === 'resumed') push(`- ${time} ▶ resumed`);
     if (e.type === 'stopping') push(`- ${time} ■ session stopped (${e.reason})`);
     continue;

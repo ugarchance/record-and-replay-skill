@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * record-and-replay kurulumu (cross-platform): playwright paketi + (Chrome yoksa)
- * Chromium + self-test. macOS / Windows / Linux.
+ * record-and-replay setup (cross-platform): playwright package + (Chromium only
+ * when Chrome is missing) + self-tests. macOS / Windows / Linux.
  *
  * Usage: node setup.mjs [--skip-self-test]
  */
@@ -21,7 +21,9 @@ if (sh('npm', ['install', '--no-fund', '--no-audit']).status !== 0) process.exit
 
 function hasChrome() {
   if (process.platform === 'darwin') {
-    return fs.existsSync('/Applications/Google Chrome.app');
+    return ['/Applications/Google Chrome.app',
+      path.join(process.env.HOME || '', 'Applications', 'Google Chrome.app')]
+      .some((p) => fs.existsSync(p));
   }
   if (IS_WIN) {
     return [
@@ -38,30 +40,48 @@ function hasChrome() {
 }
 
 if (hasChrome()) {
-  console.log('→ Google Chrome bulundu; tarayıcı indirmesi atlanıyor (channel: chrome kullanılacak).');
+  console.log('→ Google Chrome found; skipping browser download (recorder uses channel: chrome).');
 } else {
-  console.log('→ Google Chrome yok; Chromium indiriliyor…');
+  console.log('→ No Google Chrome; downloading Chromium…');
   if (sh('npx', ['playwright', 'install', 'chromium']).status !== 0) process.exit(1);
 }
 
-// Masaüstü kayıt motoru için minimal Python venv (pynput+mss+pillow, ~50MB).
-// uv yoksa atlanır — tarayıcı modu Python'suz da tam çalışır.
+// Minimal Python venv for the desktop engine (pynput+mss+pillow, ~50 MB).
+// Skipped without uv — browser mode works fine without Python.
 const VENV = path.join(HERE, '.venv-desktop');
 const venvPython = path.join(VENV, IS_WIN ? 'Scripts' : 'bin', IS_WIN ? 'python.exe' : 'python');
-if (fs.existsSync(venvPython)) {
-  console.log('→ Masaüstü venv mevcut (.venv-desktop).');
+let desktopReady = fs.existsSync(venvPython);
+if (desktopReady) {
+  console.log('→ Desktop venv already present (.venv-desktop).');
 } else if (spawnSync('uv', ['--version'], { stdio: 'ignore', shell: IS_WIN }).status === 0) {
-  console.log('→ Masaüstü kayıt venv\'i kuruluyor (pynput+mss+pillow)…');
+  console.log('→ Installing desktop recording venv (pynput+mss+pillow)…');
   if (sh('uv', ['venv', '--python', '3.12', VENV]).status === 0) {
-    sh('uv', ['pip', 'install', '--python', venvPython, 'pynput', 'mss', 'pillow']);
+    desktopReady = sh('uv', ['pip', 'install', '--python', venvPython, 'pynput', 'mss', 'pillow']).status === 0;
   }
 } else {
-  console.log('→ uv bulunamadı; masaüstü modu için: https://docs.astral.sh/uv/ kurup `node setup.mjs` tekrar çalıştırın (tarayıcı modu etkilenmez).');
+  console.log('→ uv not found; for desktop mode install https://docs.astral.sh/uv/ and rerun `node setup.mjs` (browser mode is unaffected).');
 }
 
 if (!process.argv.includes('--skip-self-test')) {
-  console.log('→ Self-test çalıştırılıyor…');
+  console.log('→ Running browser self-test…');
   if (sh('node', [path.join('scripts', 'recorder.mjs'), '--self-test']).status !== 0) process.exit(1);
+  if (desktopReady) {
+    console.log('→ Running desktop self-test…');
+    if (sh(venvPython, [path.join('scripts', 'desktop-selftest.py')]).status !== 0) process.exit(1);
+  }
 }
 
-console.log('✓ Kurulum tamam. Ajan dizinlerine bağlamak için: node install.mjs');
+if (desktopReady && process.platform === 'darwin') {
+  // Desktop capture silently records nothing without TCC permission, so report
+  // it here rather than letting the first real recording come back empty.
+  const r = spawnSync(venvPython, [path.join(HERE, 'scripts', 'desktop-permissions.py')], { encoding: 'utf8' });
+  try {
+    const perms = JSON.parse((r.stdout || '{}').trim());
+    if (perms.inputMonitoring === false || perms.screenRecording === false) {
+      console.log('→ macOS permissions still missing for desktop mode. Grant them with:');
+      console.log('    node scripts/desktop-record.mjs permissions');
+    }
+  } catch { /* ignore */ }
+}
+
+console.log('✓ Setup complete. Link into agent directories with: node install.mjs');

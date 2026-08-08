@@ -16,8 +16,8 @@ Pick browser mode whenever the workflow is browser-only — its semantic selecto
 
 ```bash
 cd ~/.agents/skills/record-and-replay
-node setup.mjs      # npm install + (Chrome yoksa) Chromium + self-test
-node install.mjs    # ajan skill dizinlerine bağla (macOS/Linux symlink, Windows junction)
+node setup.mjs      # npm install + (Chromium only if Chrome is missing) + self-tests
+node install.mjs    # link into agent skill dirs (symlink on macOS/Linux, junction on Windows)
 ```
 
 Installs the `playwright` npm package. Browsers are NOT downloaded when Google Chrome is installed (the recorder uses `channel: 'chrome'`); otherwise the script downloads Chromium. Both scripts are cross-platform (Node).
@@ -82,24 +82,29 @@ Before creating or refining a skill, read and follow the `skill-creator` skill i
 
 ## Desktop recording (macOS, Windows, Linux/X11)
 
-Setup: `node setup.mjs` (creates the minimal `.venv-desktop` Python env — pynput+mss+pillow, ~50 MB; requires [uv](https://docs.astral.sh/uv/)). Permissions: on macOS grant Input Monitoring + Screen Recording + Accessibility to the **terminal app running the agent** (System Settings → Privacy & Security). Without permissions the capture silently records 0 events — check with `status` after the first 10 seconds.
+Setup: `node setup.mjs` (creates the minimal `.venv-desktop` Python env — pynput+mss+pillow, ~50 MB; requires [uv](https://docs.astral.sh/uv/)).
 
-The engine is a single-process recorder (~0-3% CPU): input event stream + active-window changes + a half-resolution JPEG at each click (max 1/700ms) → `desktop-events.jsonl` + `screens/`. This is Codex-parity: Codex's Record & Replay also records an event/context stream, **not video** — do not try to add continuous video/screen capture; it can overwhelm the machine.
+**Permissions (macOS)**: the recorder preflights them and reports machine-readable state, so never guess. `start` prints `permissions: {inputMonitoring, screenRecording, grantTo}` plus a `warning` when something is missing, and automatically pops the system dialog and opens the right Settings pane (`--no-permission-prompt` disables that; `node scripts/desktop-record.mjs permissions` runs it on demand). **`grantTo` names the app the user must grant** — a TCC grant binds to the `.app` bundle hosting the agent, not to Python, and **that app must be restarted afterwards**. Relay `grantTo` verbatim; telling the user "grant it to your terminal" is usually wrong.
+
+The engine is a single-process recorder (~0-3% CPU): input event stream + active-window/title changes + a half-resolution JPEG at each click (max 1/700ms) → `desktop-events.jsonl` + `screens/`. On macOS each click also carries the accessibility description of the element under the cursor (`kind: "target"` line, joined to the click by `forSeq`) — a semantic target such as `AXButton "Save"` instead of a bare coordinate. Screenshots and AX queries run on a worker thread, never in the input callback (blocking there can get the macOS event tap silently disabled mid-recording).
+
+This is Codex-parity: Codex's Record & Replay also records an event/context stream, **not video** — do not try to add continuous video/screen capture; it can overwhelm the machine.
 
 Workflow mirrors browser mode (all commands cross-platform):
 
-1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/`. It prints `{"status":"recording",...}` on success; on `recording_already_active` or `start_failed`, report the real problem.
-2. **Verify once** ~10s in: `node scripts/desktop-record.mjs status <slug>` — if the user is active but `actionEvents` stays 0, permissions are missing; tell the user which ones. Then end your turn as in browser mode (no polling).
+1. Start (background is handled by the script): `node scripts/desktop-record.mjs start <slug> [minutes]` — outputs to `~/.agents/recordings/<slug>/`. It returns only once capture is actually live, printing `{"status":"recording",...}`; on `recording_already_active` or `start_failed`, report the real problem. If the output carries a `warning`, capture is running but will produce nothing useful — relay the warning (with `grantTo`) before telling the user to start working.
+2. **Verify once** ~10s in: `node scripts/desktop-record.mjs status <slug>` — if the user is active but `actionEvents` stays 0, permissions are missing; report `warning`/`grantTo`. Then end your turn as in browser mode (no polling).
 3. Pause/resume: `node scripts/desktop-record.mjs pause <slug>` / `resume <slug>`. Pause closes the current segment and stops all capture; resume opens a new segment. `status` reports `paused: true`.
 4. Stop: `node scripts/desktop-record.mjs stop <slug>` — signal-free on every platform: the recorder watches a STOP file and finalizes gracefully (also auto-stops at the time limit; works from paused state too). `cleanStop: false` in the output means the fallback kill was needed.
-5. Inspect: `python3 scripts/desktop-summarize.py <outDir>` (Windows: `python`) → markdown timeline (window-titled sections, coalesced typing, clicks with their screenshot refs; segments merged in order with pause markers). Read a few JPEGs from `screens/` around the key moments for visual context.
+5. Inspect: `python3 scripts/desktop-summarize.py <outDir>` (Windows: `python`) → markdown timeline (window-titled sections, coalesced typing, clicks with their semantic target and screenshot ref; segments merged in order with pause markers). Read a few JPEGs from `screens/` around the key moments for visual context.
 6. Then follow the same rules as browser mode: cancellation by content, create a skill by default, ask when ambiguous.
 
 Desktop-specific caveats:
 
 - **NO masking**: every keystroke and screenshot is raw. Treat `desktop-events.jsonl` and `screens/` as fully sensitive; never quote literal secrets — use placeholders.
-- Desktop events are coordinates + window titles, weaker than browser selectors. When generating a replay skill, map actions to the shared `computer-use` skill's semantic tools (accessibility-tree find + click/type via cua-driver) instead of raw coordinates; use the recording as intent evidence.
+- Desktop events are still weaker than browser selectors. Prefer the captured AX target (`role` + `title`/`description`/`value`) over coordinates; when generating a replay skill, map actions to the shared `computer-use` skill's semantic tools (accessibility-tree find + click/type via cua-driver). Use the recording as intent evidence, and fall back to coordinates only when no target was captured.
 - One desktop recording at a time (`~/.agents/recordings/.desktop-lock`); browser and desktop recordings may run together only if the workflow genuinely spans both.
+- Restarting with the same slug archives the previous run's segments and `screens/` as `.bak` — old evidence never leaks into the new timeline.
 
 ## Files
 
@@ -108,7 +113,10 @@ Desktop-specific caveats:
 | `scripts/recorder.mjs` | Browser recorder. `--self-test` runs a headless end-to-end check (throwaway profile). |
 | `scripts/summarize.mjs` | `events.jsonl` → compact markdown timeline (`--full` for everything). |
 | `scripts/replay-template.mjs` | Skeleton for generated browser replay scripts. |
-| `scripts/desktop-record.mjs` | Desktop recorder driver: `start/pause/resume/stop/status <slug>` — cross-platform. |
-| `scripts/desktop-lite-recorder.py` | Desktop engine: single-process event/window/click-screenshot stream (~0-3% CPU). |
-| `scripts/desktop-summarize.py` | `desktop-events.jsonl` → markdown timeline (segments merged). |
+| `scripts/desktop-record.mjs` | Desktop recorder driver: `start/pause/resume/stop/status <slug>`, `permissions` — cross-platform. |
+| `scripts/desktop-lite-recorder.py` | Desktop engine: event/window/click-screenshot/AX-target stream (~0-3% CPU). |
+| `scripts/desktop-permissions.py` | macOS permission preflight; `--request` opens the system dialog + Settings pane. |
+| `scripts/desktop-selftest.py` | Desktop engine end-to-end self-test (fakes pynput, so it needs no permissions). |
+| `scripts/desktop-summarize.py` | `desktop-events.jsonl` → markdown timeline (segments merged, AX targets joined). |
+| `bench/browser-overhead.mjs`, `bench/desktop-capture.py` | Performance harnesses for both recorders. |
 | `setup.mjs` / `install.mjs` | Cross-platform setup / link into agent skill dirs (`.sh` wrappers exist for POSIX). |

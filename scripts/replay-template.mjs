@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * record-and-replay — replay şablonu.
+ * record-and-replay — replay template.
  *
- * Kayıttan skill üretirken UI-replay gerekiyorsa bu iskeleti kopyalayıp
- * adım listesini doldurun. Kurallar:
- *   - Koordinat DEĞİL, semantik locator kullanın: getByTestId > getByRole > getByLabel > getByText.
- *   - Her kritik adımdan sonra doğrulama yapın (expect / waitFor).
- *   - Hassas değerleri (şifre, token) env değişkeninden alın, koda gömmeyin.
- *   - Kaydedicinin kalıcı profili (login oturumları) yeniden kullanılır.
+ * When a generated skill genuinely needs UI replay, copy this skeleton and fill
+ * in the step list. Rules:
+ *   - Use semantic locators, NOT coordinates: getByTestId > getByRole > getByLabel > getByText.
+ *   - Verify after every critical step (expect / waitFor).
+ *   - Read secrets (passwords, tokens) from env vars; never hard-code them.
+ *   - The recorder's persistent profile (logged-in sessions) is reused.
  */
 
 import path from 'node:path';
@@ -23,14 +23,14 @@ const context = await chromium
 const page = context.pages()[0] || (await context.newPage());
 
 try {
-  // === ADIMLAR — kayıttan üretilen aksiyonlarla değiştirin =================
+  // === STEPS — replace with the actions derived from the recording ==========
   await page.goto('https://example.com');
 
-  // Örnek: await page.getByRole('button', { name: 'Add expense' }).click();
-  // Örnek: await page.getByLabel('Amount').fill(process.env.AMOUNT ?? '100');
-  // Örnek doğrulama:
+  // e.g. await page.getByRole('button', { name: 'Add expense' }).click();
+  // e.g. await page.getByLabel('Amount').fill(process.env.AMOUNT ?? '100');
+  // e.g. verification:
   // await page.getByText('Expense saved').waitFor({ timeout: 10_000 });
-  // ==========================================================================
+  // =========================================================================
 
   console.log(JSON.stringify({ status: 'ok' }));
 } catch (error) {

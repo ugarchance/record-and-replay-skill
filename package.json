@@ -2,11 +2,17 @@
   "name": "record-and-replay-skill",
   "private": true,
   "type": "module",
-  "description": "Playwright-based user action recorder for turning browser demonstrations into reusable agent skills.",
+  "description": "Agent-agnostic recorder that turns browser and desktop demonstrations into reusable agent skills.",
   "scripts": {
     "record": "node scripts/recorder.mjs",
     "summarize": "node scripts/summarize.mjs",
-    "self-test": "node scripts/recorder.mjs --self-test"
+    "self-test": "node scripts/recorder.mjs --self-test",
+    "self-test:desktop": "./.venv-desktop/bin/python scripts/desktop-selftest.py",
+    "bench:browser": "node bench/browser-overhead.mjs",
+    "bench:desktop": "./.venv-desktop/bin/python bench/desktop-capture.py"
+  },
+  "engines": {
+    "node": ">=18"
   },
   "dependencies": {
     "playwright": "^1.61.0"

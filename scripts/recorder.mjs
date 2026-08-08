@@ -20,8 +20,8 @@
  * Outputs in <outDir>:
  *   session.json   — status, timing, endReason, paths (written at start, updated at end)
  *   events.jsonl   — one JSON event per line (primary evidence)
- *   trace-NNN.zip  — Playwright trace chunks (60s checkpoints; Cmd+Q en fazla son
- *                    chunk'ı kaybettirir); open with `npx playwright show-trace trace-*.zip`
+ *   trace-NNN.zip  — Playwright trace chunks (60s checkpoints; Cmd+Q loses at most
+ *                    the last chunk); open with `npx playwright show-trace trace-*.zip`
  */
 
 import fs from 'node:fs';
@@ -49,24 +49,25 @@ if (!Number.isFinite(minutesNum) || minutesNum <= 0) {
 }
 const MINUTES = Math.min(minutesNum, 240);
 const BROWSER_PREF = argValue('--browser', 'chrome'); // chrome | chromium
-// Trace modu: light (varsayılan — DOM snapshot var, sürekli screenshot YOK; CPU dostu),
-// full (screenshot'lı, ağır), off (sadece events.jsonl).
+// Trace mode: light (default — DOM snapshots, NO continuous screenshots; CPU friendly),
+// full (with screenshots, heavy), off (events.jsonl only).
 const TRACE_MODE = ['light', 'full', 'off'].includes(argValue('--trace', 'light'))
   ? argValue('--trace', 'light') : 'light';
-// Varsayılan kontrol yüzeyi ayrı yüzen mini pencere (Codex tarzı); --badge
-// sayfa-içi rozete döner (panelin açılamadığı ortamlar için).
+// The default control surface is a separate floating mini window (Codex style);
+// --badge falls back to an in-page badge for environments where it cannot open.
 const USE_BADGE = hasFlag('--badge');
 const SESSION_NAME =
   argValue('--name') || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 
 const RECORDINGS_ROOT = path.join(os.homedir(), '.agents', 'recordings');
+const OUT_DIR_IS_TEMP = SELF_TEST && !argValue('--out');
 const OUT_DIR = path.resolve(
   argValue('--out') ||
-    (SELF_TEST
+    (OUT_DIR_IS_TEMP
       ? fs.mkdtempSync(path.join(os.tmpdir(), 'rr-selftest-out-'))
       : path.join(RECORDINGS_ROOT, SESSION_NAME))
 );
-// Self-test paylaşılan profile dokunmaz: login oturumlarını kirletmesin diye tek kullanımlık profil.
+// Self-test never touches the shared profile: a throwaway profile keeps logins clean.
 const PROFILE_DIR = SELF_TEST
   ? fs.mkdtempSync(path.join(os.tmpdir(), 'rr-selftest-'))
   : path.join(RECORDINGS_ROOT, '.browser-profile');
@@ -114,10 +115,10 @@ if (!SELF_TEST) {
 // ---------------------------------------------------------------------------
 // Event sink
 // ---------------------------------------------------------------------------
-// Eski çalışmadan kalan STOP/PAUSE dosyaları yeni oturumu etkilemesin.
+// Stale STOP/PAUSE files from a previous run must not affect this session.
 try { fs.rmSync(STOP_PATH, { force: true }); } catch {}
 try { fs.rmSync(PAUSE_PATH, { force: true }); } catch {}
-// Aynı --name ile ikinci kayıt eskisinin üzerine append etmesin: eskisini yedekle.
+// A second recording with the same --name must not append to the old one: back it up.
 if (fs.existsSync(EVENTS_PATH)) {
   const stamp = new Date(fs.statSync(EVENTS_PATH).mtimeMs).toISOString().replace(/[:.]/g, '-');
   fs.renameSync(EVENTS_PATH, path.join(OUT_DIR, `events-${stamp}.jsonl.bak`));
@@ -126,8 +127,8 @@ const eventsStream = fs.createWriteStream(EVENTS_PATH, { flags: 'w' });
 let seq = 0;
 const startedAt = Date.now();
 
-// Kötü niyetli/hatalı sayfa JS'inin diski doldurmasına karşı: saniye başına ve
-// toplam event sınırı. Gerçek kullanıcı aksiyonları bu limitlerin çok altında kalır.
+// Guards against malicious/buggy page JS filling the disk: per-second and total
+// event caps. Real user actions stay far below these limits.
 const MAX_EVENTS_TOTAL = 100_000;
 const MAX_EVENTS_PER_SEC = 200;
 let rateWindowStart = Date.now();
@@ -135,7 +136,7 @@ let rateWindowCount = 0;
 let rateLimitedNoted = false;
 
 function emit(evt) {
-  // Duraklatılmışken kullanıcı/sayfa olayları düşürülür; oturum işaretleri kalır.
+  // While paused, user/page events are dropped; session markers still pass through.
   if (paused && evt.kind !== 'session') return;
   if (seq >= MAX_EVENTS_TOTAL) {
     requestStop('event_limit');
@@ -185,22 +186,22 @@ const NONCE = crypto.randomUUID();
 
 const INIT_SCRIPT = `(() => {
   if (window.__rrInstalled) return;
-  // Kontrol paneli penceresi kayıt yüzeyi DEĞİL: hiçbir listener takma.
+  // The control panel window is NOT a recording surface: attach no listeners.
   if (location.href.indexOf('__rr_control_panel__') !== -1) return;
   window.__rrInstalled = true;
 
-  // Binding'i closure'a al ve window'dan sil: sayfa JS'i event enjekte edemesin.
+  // Capture the binding in a closure and delete it from window so page JS cannot inject events.
   const __emit = window.__rrEmit;
   try { delete window.__rrEmit; } catch {}
 
-  // İngilizce + Türkçe hassas alan anahtar kelimeleri (probe aksan-katlanmış test edilir).
+  // English + Turkish sensitive-field keywords (the probe is tested accent-folded).
   const SENSITIVE = /passw|otp|one-?time|cvv|cvc|card|secret|token|pin\\b|ssn|tckn|iban|auth|parola|sifre|gizli|kart|kimlik|guvenlik|dogrulama|hesap ?no/i;
   const MASK = '***MASKED***';
 
   function foldTurkish(s) {
     return String(s).toLowerCase().normalize('NFD')
       .replace(/[\\u0300-\\u036f\\u0327]/g, '')
-      .replace(/\\u0131/g, 'i'); // dotless ı NFD ile ayrışmaz
+      .replace(/\\u0131/g, 'i'); // dotless i does not decompose under NFD
   }
 
   function isSensitive(el) {
@@ -215,7 +216,7 @@ const INIT_SCRIPT = `(() => {
     return SENSITIVE.test(probe);
   }
 
-  // Görünen/kopyalanan metin için şekil-bazlı sır tespiti (OTP, API key, JWT...).
+  // Shape-based secret detection for visible/copied text (OTP, API key, JWT…).
   function looksLikeSecret(s) {
     const t = String(s || '').trim();
     if (/^\\d{6,8}$/.test(t)) return true;
@@ -283,7 +284,7 @@ const INIT_SCRIPT = `(() => {
     return parts.join(' > ');
   }
 
-  // Birden fazla selector adayı üretilir; skill'e çevirirken en sağlamı seçilir.
+  // Emit several selector candidates; skill generation picks the most robust one.
   function describe(el) {
     if (!el || el.nodeType !== 1) return null;
     const d = {
@@ -323,7 +324,7 @@ const INIT_SCRIPT = `(() => {
   function send(payload) {
     try {
       if (__emit) __emit({ nonce: '${NONCE}', frameUrl: location.href, ...payload });
-    } catch { /* binding henüz hazır değilse sessizce düş */ }
+    } catch { /* drop silently if the binding is not ready yet */ }
   }
 
   // --- click / dblclick / contextmenu -------------------------------------
@@ -331,7 +332,7 @@ const INIT_SCRIPT = `(() => {
     window.addEventListener(type, (e) => {
       if (!e.isTrusted || isOurUi(e)) return;
       const el = targetOf(e);
-      // Tıklanabilir atayı bul: doğrudan span'e gelen tık yerine button/a hedeflenir.
+      // Find the clickable ancestor: target the button/a rather than an inner span.
       const clickable = el && el.closest
         ? el.closest('button, a, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], input, select, textarea, summary, label, [onclick]') || el
         : el;
@@ -362,7 +363,7 @@ const INIT_SCRIPT = `(() => {
     if (el && inputTimers.has(el)) flushInput(el);
   }, { capture: true, passive: true });
 
-  // --- change (select / checkbox / radio / file + Enter-submit öncesi text) -
+  // --- change (select / checkbox / radio / file + text before Enter-submit) ----
   window.addEventListener('change', (e) => {
     if (!e.isTrusted && !window.__rrSelfTest) return;
     const el = targetOf(e);
@@ -377,19 +378,22 @@ const INIT_SCRIPT = `(() => {
       const names = Array.from(el.files || []).map((f) => f.name);
       send({ type: 'file_chosen', target: describe(el), files: names });
     } else if (inputTimers.has(el)) {
-      // Enter-submit navigasyonu debounce timer'ını öldürmeden değeri kaydet.
+      // Record the value before Enter-submit navigation kills the debounce timer.
       flushInput(el);
     }
   }, { capture: true, passive: true });
 
-  // --- keydown: sadece özel tuşlar ve kısayollar (düz karakterler input'ta) -
+  // --- keydown: special keys and shortcuts only (plain characters arrive via input)
   window.addEventListener('keydown', (e) => {
     if (!e.isTrusted || isOurUi(e)) return;
+    // A held key (arrows/Backspace) fires ~30 events/s; repeats bloat the stream
+    // and trip the rate limit — the first press carries the whole meaning.
+    if (e.repeat) return;
     const special = e.key && e.key.length > 1 && !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key);
     const combo = (e.metaKey || e.ctrlKey || e.altKey) && e.key && e.key.length === 1;
     if (!special && !combo) return;
     const el = targetOf(e);
-    // Enter form submit'i tetikleyebilir; bekleyen input değerini önce yaz.
+    // Enter can trigger a form submit; flush the pending input value first.
     if (e.key === 'Enter' && el && inputTimers.has(el)) flushInput(el);
     if (combo && isSensitive(el)) return;
     send({
@@ -400,7 +404,7 @@ const INIT_SCRIPT = `(() => {
     });
   }, { capture: true, passive: true });
 
-  // --- submit: önce formdaki bekleyen tüm input'ları flush et ---------------
+  // --- submit: flush every pending input in the form first -------------------
   window.addEventListener('submit', (e) => {
     const form = targetOf(e);
     if (form && form.elements) {
@@ -411,7 +415,7 @@ const INIT_SCRIPT = `(() => {
     send({ type: 'submit', target: describe(form) });
   }, { capture: true, passive: true });
 
-  // --- text selection (mouseup ile örneklenir; sır görünümlü metin maskelenir)
+  // --- text selection (sampled on mouseup; secret-looking text is masked) -----
   window.addEventListener('mouseup', () => {
     setTimeout(() => {
       const sel = String(window.getSelection ? window.getSelection() : '');
@@ -422,15 +426,15 @@ const INIT_SCRIPT = `(() => {
     }, 0);
   }, { capture: true, passive: true });
 
-  // --- copy (sır görünümlü içerik maskelenir) --------------------------------
+  // --- copy (secret-looking content is masked) -------------------------------
   window.addEventListener('copy', () => {
     const sel = String(window.getSelection ? window.getSelection() : '');
     const masked = looksLikeSecret(sel) || isSensitive(document.activeElement);
     send({ type: 'copy', text: masked ? MASK : truncate(sel, 200), length: sel.length });
   }, { capture: true, passive: true });
 
-  // --- paste: içerik ASLA loglanmaz (parola yöneticisi sızıntısı riski).
-  // Yapıştırılan nihai değer, hassas olmayan alanlarda zaten input event'inde görünür.
+  // --- paste: content is NEVER logged (password-manager leak risk). The final
+  // pasted value already shows up in the input event for non-sensitive fields.
   window.addEventListener('paste', (e) => {
     const el = targetOf(e);
     const text = e.clipboardData ? e.clipboardData.getData('text') : '';
@@ -442,7 +446,7 @@ const INIT_SCRIPT = `(() => {
     });
   }, { capture: true, passive: true });
 
-  // --- scroll (1sn debounce, kaba konum) ------------------------------------
+  // --- scroll (1s debounce, coarse position) ---------------------------------
   let scrollTimer = null;
   window.addEventListener('scroll', () => {
     if (scrollTimer) clearTimeout(scrollTimer);
@@ -452,10 +456,10 @@ const INIT_SCRIPT = `(() => {
     }, 1000);
   }, { capture: true, passive: true });
 
-  // --- REC rozeti (sadece --badge modunda; varsayılan kontrol yüzeyi paneldir)
+  // --- REC badge (only in --badge mode; the default control surface is the panel)
   if (window === window.top && ${USE_BADGE}) {
-    // Otoriter pause durumu Node tarafındadır; buton tıkları Node'a gider,
-    // Node yeni durumu __rrSetPaused ile tüm sayfalara yayınlar.
+    // Node owns the authoritative pause state; button clicks go to Node, which
+    // broadcasts the new state to every page via __rrSetPaused.
     let rrPaused = ${JSON.stringify(false)};
     let badgeUpdate = null;
     window.__rrSetPaused = (p) => { rrPaused = !!p; if (badgeUpdate) badgeUpdate(); };
@@ -480,7 +484,7 @@ const INIT_SCRIPT = `(() => {
       root.getElementById('pause').addEventListener('click', () => {
         send({ type: 'rr_pause_clicked' });
       });
-      // Duraklatılan süre sayaçtan düşülür; rozet PAUSED durumunu gösterir.
+      // Paused time is excluded from the counter; the badge shows PAUSED.
       let acc = 0;
       let last = Date.now();
       badgeUpdate = () => {
@@ -524,9 +528,9 @@ Avoid quitting the browser entirely (Cmd+Q) — the last minute of visual trace 
 </div></body>`)}`;
 
 // ---------------------------------------------------------------------------
-// Kontrol paneli: ayrı, küçük bir tarayıcı penceresi (Codex'in native
-// Recording Controls NSPanel'inin karşılığı). Kayıt yüzeyinin dışında yaşar:
-// init script bu sayfaya listener takmaz, event'leri kayda girmez.
+// Control panel: a separate small browser window (the counterpart of Codex's
+// native Recording Controls NSPanel). It lives outside the recording surface:
+// the init script attaches no listeners there and its events never enter the log.
 // ---------------------------------------------------------------------------
 const PANEL_MARKER = '__rr_control_panel__';
 const PANEL_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>Recording</title></head>
@@ -589,12 +593,12 @@ let traceChunks = [];
 let chunkIndex = 0;
 let chunkBusy = false;
 
-// Pause: event akışı VE trace (screenshot/DOM snapshot) birlikte durur —
-// duraklatılan anlar hiçbir kayda girmez (gizlilik garantisi).
+// Pause stops the event stream AND the trace (screenshots/DOM snapshots) together —
+// paused moments enter no recording at all (privacy guarantee).
 async function setPaused(next) {
   if (stopping || !context || paused === next) return;
   if (next) {
-    // Önce işaret ve bayrak: sonrasında gelen olaylar düşürülür.
+    // Marker first, then the flag: everything arriving afterwards is dropped.
     emit({ kind: 'session', type: 'paused' });
     paused = true;
   } else {
@@ -602,8 +606,8 @@ async function setPaused(next) {
     emit({ kind: 'session', type: 'resumed' });
   }
   writeSession({ status: 'recording', paused });
-  // PAUSE dosyası durumu yansıtır (ajan `status` yerine dosyaya da bakabilir);
-  // izleyici kenar-tetiklemeli olduğundan bu senkron döngü yaratmaz.
+  // The PAUSE file mirrors the state (an agent may watch the file instead of
+  // `status`); the watcher is edge-triggered, so this creates no feedback loop.
   try {
     if (paused) fs.writeFileSync(PAUSE_PATH, 'paused\n');
     else fs.rmSync(PAUSE_PATH, { force: true });
@@ -632,8 +636,8 @@ async function setPaused(next) {
   }
 }
 
-// Periyodik trace checkpoint'i: Cmd+Q / son pencere kapanışında en fazla son
-// chunk kaybolur; önceki chunk'lar diskte kalır.
+// Periodic trace checkpoint: on Cmd+Q or last-window close, at most the current
+// chunk is lost; earlier chunks stay on disk.
 async function rotateTraceChunk() {
   if (chunkBusy || stopping || paused || !context) return;
   chunkBusy = true;
@@ -660,21 +664,21 @@ async function requestStop(reason) {
 
   emit({ kind: 'session', type: 'stopping', reason });
 
-  // Devam eden chunk rotasyonu varsa bitmesini bekle (en fazla 5 sn).
+  // Wait for an in-flight chunk rotation to finish (5 s max).
   for (let i = 0; chunkBusy && i < 50; i += 1) {
     await new Promise((r) => setTimeout(r, 100));
   }
 
   if (context) {
     if (TRACE_MODE !== 'off' && !paused) {
-      // Pause durumunda aktif chunk yoktur; final chunk sadece kayıt sürüyorsa alınır.
+      // While paused there is no active chunk; only take a final one if still recording.
       chunkIndex += 1;
       const finalChunk = path.join(OUT_DIR, `trace-${String(chunkIndex).padStart(3, '0')}.zip`);
       try {
         await context.tracing.stopChunk({ path: finalChunk });
         traceChunks.push(finalChunk);
       } catch (e) {
-        // Tarayıcı öldüyse (Cmd+Q) son chunk kaybolur; öncekiler diskte.
+        // If the browser died (Cmd+Q) the last chunk is lost; earlier ones survive.
         emit({ kind: 'session', type: 'trace_error', message: String(e && e.message) });
       }
     }
@@ -684,7 +688,7 @@ async function requestStop(reason) {
 
   await new Promise((resolve) => eventsStream.end(resolve));
 
-  // Discard (Codex'in "Discard Recording"i): kanıtları sil, oturumu işaretle.
+  // Discard (Codex's "Discard Recording"): delete the evidence, mark the session.
   if (discarding) {
     try { fs.rmSync(EVENTS_PATH, { force: true }); } catch {}
     for (const c of traceChunks) { try { fs.rmSync(c, { force: true }); } catch {} }
@@ -718,7 +722,7 @@ async function requestStop(reason) {
     const submitted = domEvents.some((l) => l.type === 'submit');
     const pausedMark = lines.some((l) => l.kind === 'session' && l.type === 'paused');
     const resumedSeq = lines.find((l) => l.kind === 'session' && l.type === 'resumed')?.seq ?? Infinity;
-    // #btn2'ye biri pause sırasında (düşmeli), biri resume sonrası tıklandı → tek kayıt, resume'dan sonra.
+    // #btn2 was clicked once while paused (must drop) and once after resume → exactly one record, after resume.
     const btn2Clicks = domEvents.filter((l) => l.type === 'click' && l.target?.selectors?.id === 'btn2');
     const pauseFilterOk = btn2Clicks.length === 1 && btn2Clicks[0].seq > resumedSeq;
     const ok = domEvents.some((l) => l.type === 'click') && plainInput && maskedInput && enterFlushed && submitted
@@ -727,6 +731,7 @@ async function requestStop(reason) {
       console.log(JSON.stringify({ pausedMark, resumedSeq, btn2Clicks: btn2Clicks.length, chunks: traceChunks.length, plainInput: !!plainInput, maskedInput: !!maskedInput, enterFlushed: !!enterFlushed, submitted }));
     }
     console.log(ok ? 'SELF-TEST PASS' : 'SELF-TEST FAIL');
+    if (OUT_DIR_IS_TEMP && ok) { try { fs.rmSync(OUT_DIR, { recursive: true, force: true }); } catch {} }
     process.exit(ok ? 0 : 1);
   }
   process.exit(0);
@@ -756,7 +761,7 @@ try {
 }
 
 if (TRACE_MODE !== 'off') {
-  // light: DOM snapshot'ları var, sürekli screencast YOK — CPU dostu varsayılan.
+  // light: DOM snapshots on, continuous screencast OFF — the CPU-friendly default.
   await context.tracing.start({
     screenshots: TRACE_MODE === 'full',
     snapshots: true,
@@ -766,8 +771,8 @@ if (TRACE_MODE !== 'off') {
   traceTimer = setInterval(rotateTraceChunk, 60_000);
 }
 
-// Stop butonu ve DOM olayları bu binding üzerinden düşer. Nonce, init script'in
-// closure'ı dışından (sayfa JS'i) gelen sahte çağrıları eler.
+// The Stop button and DOM events arrive through this binding. The nonce rejects
+// forged calls made from outside the init script's closure (i.e. page JS).
 await context.exposeBinding('__rrEmit', (source, payload) => {
   if (!payload || payload.nonce !== NONCE) return;
   const { nonce, ...rest } = payload;
@@ -788,7 +793,7 @@ await context.exposeBinding('__rrEmit', (source, payload) => {
     requestStop('user_discarded');
     return;
   }
-  // Panel sayfasından kontrol-dışı hiçbir şey kayda girmez (zaten listener yok).
+  // Nothing but controls comes from the panel page (it has no listeners anyway).
   if (srcPage && srcPage === controlPage) return;
   emit({ kind: 'dom', url, ...rest });
 });
@@ -798,7 +803,7 @@ let openPages = 0;
 const attachedPages = new WeakSet();
 const isPanel = (page) => page === controlPage || page.url().includes(PANEL_MARKER);
 function attachPage(page) {
-  if (isPanel(page)) return; // panel penceresi kayıt yüzeyi değil
+  if (isPanel(page)) return; // the panel window is not a recording surface
   attachedPages.add(page);
   openPages += 1;
   emit({ kind: 'page', type: 'page_opened', url: page.url() });
@@ -806,15 +811,15 @@ function attachPage(page) {
     if (isPanel(page)) return;
     if (frame === page.mainFrame()) {
       emit({ kind: 'page', type: 'navigated', url: frame.url() });
-      // Yeni dokümandaki rozet varsayılan olarak "kayıtta" görünür; duraklatılmışsa senkronla.
+      // A fresh document's badge defaults to "recording"; resync it when paused.
       if (paused) page.evaluate('window.__rrSetPaused && window.__rrSetPaused(true)').catch(() => {});
     }
   });
   page.on('download', (dl) => {
     emit({ kind: 'page', type: 'download', url: dl.url(), filename: dl.suggestedFilename() });
   });
-  // Dinleyici kayıtlı ama accept/dismiss çağrılmıyor: native dialog ekranda kalır,
-  // kullanıcı kendisi cevaplar; biz sadece kaydederiz.
+  // The listener is registered but never accepts/dismisses: the native dialog stays
+  // on screen for the user to answer; we only record it.
   page.on('dialog', (dialog) => {
     emit({ kind: 'page', type: 'dialog', dialogType: dialog.type(), message: dialog.message().slice(0, 300) });
   });
@@ -823,7 +828,7 @@ function attachPage(page) {
     openPages -= 1;
     emit({ kind: 'page', type: 'page_closed' });
     if (openPages <= 0 && !stopping) {
-      // Kısa gecikme: kullanıcı sekme kapatıp yenisini açıyor olabilir.
+      // Small delay: the user may be closing one tab and opening another.
       setTimeout(() => { if (openPages <= 0) requestStop('browser_closed'); }, 1500);
     }
   });
@@ -831,7 +836,7 @@ function attachPage(page) {
 context.on('page', attachPage);
 for (const page of context.pages()) attachPage(page);
 
-// --- Kontrol panelini aç (varsayılan; --badge modunda sayfa-içi rozet kullanılır)
+// --- Open the control panel (default; --badge mode uses the in-page badge instead)
 const PANEL_URL = 'data:text/html,' + encodeURIComponent(PANEL_HTML.replace('%NONCE%', NONCE));
 async function openControlPanel() {
   if (stopping || USE_BADGE) return;
@@ -839,7 +844,7 @@ async function openControlPanel() {
   const opener = context.pages().find((p) => !p.isClosed() && !isPanel(p));
   if (!opener) return;
   try {
-    // Ekranın sağ altına konumlan (headless'ta varsayılanlar yeterli).
+    // Position bottom-right (defaults are fine under headless).
     const geom = await opener.evaluate(() => ({
       w: screen.availWidth || 1280,
       h: screen.availHeight || 800,
@@ -851,7 +856,7 @@ async function openControlPanel() {
     const pagePromise = context.waitForEvent('page', { timeout: 8000 });
     const browser = context.browser();
     if (browser) {
-      // Birincil yol: CDP ile gerçek ayrı pencere (popup engellerinden bağımsız).
+      // Primary path: a real separate window via CDP (immune to popup blockers).
       const cdp = await browser.newBrowserCDPSession();
       await cdp.send('Target.createTarget', { url: PANEL_URL, newWindow: true, width: W, height: H, left, top });
       await cdp.detach().catch(() => {});
@@ -861,14 +866,16 @@ async function openControlPanel() {
       }, [PANEL_URL, left, top, W, H]);
     }
     const panel = await pagePromise;
-    await panel.waitForURL((u) => String(u).includes(PANEL_MARKER), { timeout: 8000 });
-    // attachPage bu sayfayı about:blank aşamasında saymış olabilir; geri düş.
-    if (attachedPages.has(panel)) openPages -= 1;
+    // attachPage may have counted this page while it was still about:blank; undo
+    // that BEFORE waitForURL — if that times out the counter stays inflated and the
+    // recording can no longer stop itself when the last tab closes.
+    if (attachedPages.has(panel)) { attachedPages.delete(panel); openPages -= 1; }
     controlPage = panel;
+    await panel.waitForURL((u) => String(u).includes(PANEL_MARKER), { timeout: 8000 });
     if (paused) panel.evaluate('window.__rrSetPaused && window.__rrSetPaused(true)').catch(() => {});
     panel.on('close', () => {
       controlPage = null;
-      // Kullanıcı paneli yanlışlıkla kapatırsa yeniden aç (kayıt sürüyorsa).
+      // Reopen if the user closed the panel by accident (while still recording).
       if (!stopping) setTimeout(() => { openControlPanel().catch(() => {}); }, 800);
     });
     emit({ kind: 'session', type: 'control_panel_opened' });
@@ -885,7 +892,7 @@ emit({
   timeLimitMinutes: MINUTES,
 });
 
-// İlk sayfa
+// First page
 let firstPage = context.pages()[0] || (await context.newPage());
 if (SELF_TEST) {
   await firstPage.addInitScript('window.__rrSelfTest = true;');
@@ -893,13 +900,12 @@ if (SELF_TEST) {
 await firstPage.goto(START_URL || START_PAGE).catch(() => {});
 await openControlPanel();
 
-// Başlangıç onayı: arka planda başlatan ajan bu satırı log'dan okuyup doğrular.
+// Startup confirmation: an agent that launched us in the background reads this line.
 console.log(JSON.stringify({ status: 'recording', outDir: OUT_DIR, sessionPath: SESSION_PATH, pid: process.pid, timeLimitMinutes: MINUTES }));
 
-// Zaman limiti + STOP/PAUSE dosyası izleyicisi. Ajan kaydı dosyayla da
-// duraklatabilir: `touch <outDir>/PAUSE` → duraklat, dosyayı sil → devam et.
-// Kenar-tetiklemeli: yalnız dosyanın belirme/silinme GEÇİŞİ aksiyon alır,
-// böylece rozet butonuyla yapılan değişiklikler ezilmez.
+// Time limit + STOP/PAUSE file watcher. An agent can also pause via the file:
+// `touch <outDir>/PAUSE` → pause, delete it → resume. Edge-triggered: only the
+// appearance/removal TRANSITION acts, so button-driven changes are not overwritten.
 timeLimitTimer = setTimeout(() => requestStop('time_limit'), MINUTES * 60 * 1000);
 let lastPauseFileState = false;
 stopFileTimer = setInterval(() => {
@@ -914,7 +920,7 @@ process.on('SIGINT', () => requestStop('signal'));
 process.on('SIGTERM', () => requestStop('signal'));
 
 // ---------------------------------------------------------------------------
-// Self-test: sentetik ama trusted (CDP Input) olaylarla uçtan uca doğrulama
+// Self-test: end-to-end verification with synthetic but trusted (CDP Input) events
 // ---------------------------------------------------------------------------
 if (SELF_TEST) {
   const page = firstPage;
@@ -932,11 +938,11 @@ if (SELF_TEST) {
   await page.keyboard.type('hello world');
   await page.click('#pw');
   await page.keyboard.type('s3cret');
-  await page.click('#q'); // blur → password alanı masked flush
+  await page.click('#q'); // blur → password field flushes masked
   await page.keyboard.type('kargo takip');
-  await page.keyboard.press('Enter'); // debounce dolmadan Enter-submit: flush şart
+  await page.keyboard.press('Enter'); // Enter-submit before the debounce fires: flush is mandatory
   await page.waitForTimeout(1500);
-  // Pause/Resume/Stop: kontrol paneli PENCERESİ üzerinden test edilir.
+  // Pause/Resume/Stop are exercised through the control panel WINDOW.
   await page.goto('data:text/html,' + encodeURIComponent('<button id="btn2">Second</button>'));
   for (let i = 0; i < 40 && (!controlPage || controlPage.isClosed()); i += 1) {
     await page.waitForTimeout(250);
@@ -947,15 +953,15 @@ if (SELF_TEST) {
   }
   await controlPage.click('#pause');
   await page.waitForTimeout(800);
-  await page.click('#btn2'); // paused — düşürülmeli
+  await page.click('#btn2'); // paused — must be dropped
   await page.waitForTimeout(400);
   await controlPage.click('#pause'); // resume
   await page.waitForTimeout(800);
-  await page.click('#btn2'); // resumed — kaydedilmeli
+  await page.click('#btn2'); // resumed — must be recorded
   await page.waitForTimeout(600);
   try {
-    await controlPage.click('#stop'); // panel üzerinden durdurma → user_stopped
+    await controlPage.click('#stop'); // stop via the panel → user_stopped
     await page.waitForTimeout(10000);
-  } catch { /* stop context'i kapatır; beklenen */ }
-  await requestStop('self_test_done'); // güvenlik ağı — stop çalıştıysa no-op
+  } catch { /* stop closes the context; expected */ }
+  await requestStop('self_test_done'); // safety net — a no-op if stop already ran
 }
